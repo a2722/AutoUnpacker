@@ -195,6 +195,65 @@ def _scan_front_for_archive(path):
     return None
 
 
+def _zip_eocd_fields(tail, e):
+    """从经典 EOCD（起点 e）取出 (cd_size, cd_off)；ZIP64 占位符返回 (None, None)。"""
+    cd_size = int.from_bytes(tail[e + 12:e + 16], "little")
+    cd_off = int.from_bytes(tail[e + 16:e + 20], "little")
+    if cd_size == 0xFFFFFFFF or cd_off == 0xFFFFFFFF:
+        return None, None
+    return cd_size, cd_off
+
+
+def _zip64_eocd_fields(tail, e):
+    """从经典 EOCD 之前最近的 ZIP64 EOCD 记录取 (cd_size, cd_off)。
+
+    结构：sig(4) rec_size(8) ver_made(2) ver_need(2) disk(4) cd_disk(4)
+          entries_disk(8) entries_total(8) cd_size(8) cd_off(8) —— 共 56 字节。
+    取不到返回 (None, None)，由调用方 fail-open。"""
+    z = tail.rfind(b"PK\x06\x06", 0, e)
+    if z < 0 or z + 56 > len(tail):
+        return None, None
+    cd_size = int.from_bytes(tail[z + 40:z + 48], "little")
+    cd_off = int.from_bytes(tail[z + 48:z + 56], "little")
+    return cd_size, cd_off
+
+
+def zip_eocd_layout(path):
+    """返回 (锚点绝对偏移, 中央目录大小, 中央目录偏移, 文件大小)；读不到返回 None。
+
+    ZIP64 归档的经典 EOCD 把 cd_size/cd_off 写成 0xFFFFFFFF 占位符，真实值在
+    `PK\\x06\\x06` 记录里 —— 直接按占位符算会得到 8.5GB 的荒唐偏移，把整条
+    「多段伪装」链路废掉（真机：5GiB 级 mp4 伪装包全部漏检/无法剥离）。
+
+    锚点是**归档起点反推的基准**：普通 ZIP 用经典 EOCD 的位置；ZIP64 必须用
+    ZIP64 EOCD（`PK\\x06\\x06`）的位置 —— 它在经典 EOCD 之前 76 字节（记录 56 +
+    定位符 20），用经典 EOCD 当基准会把起点算晚 76 字节，切出的副本前面多一截
+    junk、条目 header_offset 变负（真机实测 -76），7-Zip 直接 rc=2 打不开。
+    这与 CPython zipfile 内部 `concat = 定位点 - size_cd - offset_cd` 完全一致。
+    """
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - POLYGLOT_EOCD_RANGE))
+            tail = f.read()
+    except OSError:
+        return None
+    e = tail.rfind(b"PK\x05\x06")
+    if e < 0 or e + 22 > len(tail):
+        return None
+    eocd_abs = size - (len(tail) - e)
+    cd_size, cd_off = _zip_eocd_fields(tail, e)
+    if cd_size is not None:
+        return eocd_abs, cd_size, cd_off, size
+    z = tail.rfind(b"PK\x06\x06", 0, e)
+    if z < 0 or z + 56 > len(tail):
+        return None
+    cd_size, cd_off = _zip64_eocd_fields(tail, e)
+    if cd_size is None:
+        return None
+    return size - (len(tail) - z), cd_size, cd_off, size
+
+
 def _zip_eocd_within_file(path):
     """廉价护栏：尾部 EOCD 声明的中央目录不得越过文件末尾。
 
@@ -202,19 +261,17 @@ def _zip_eocd_within_file(path):
     荒唐地大（真机 mp4：cd_off ≈ 1.7GB ≫ 13MB 文件），据此先挡掉绝大多数巧合，
     避免随后 zipfile 按伪造的 cd_size 读入巨量数据。多段伪装时 cd_off 相对 zip
     数据起点，绝对位置 = zip 起点 + cd_off ≤ 文件尾，故 cd_off + cd_size 仍必然
-    ≤ 文件大小。读失败 / 无标准 EOCD（仅 ZIP64 定位符）一律放行（fail-open）。"""
-    try:
-        with open(path, "rb") as f:
-            size = f.seek(0, 2)
-            f.seek(max(0, size - POLYGLOT_EOCD_RANGE))
-            tail = f.read()
-    except OSError:
+    ≤ 文件大小。读失败 / 无标准 EOCD（仅 ZIP64 定位符）一律放行（fail-open）。
+
+    ZIP64：经典 EOCD 里 cd_size/cd_off 写成 0xFFFFFFFF 占位符（真机 5GB 级伪装
+    包必现），此前被当成「荒唐地大」直接否掉 —— 明明 zipfile 能正常打开，却让
+    整个伪装包漏检（真机：0.1.mp4 / 0.2.mp4 / 2.mp4 全部没被识别）。占位符时改
+    读经典 EOCD 之前的 ZIP64 记录（PK\\x06\\x06）拿真实值；ZIP64 记录也缺失则
+    无法证明越界，fail-open。"""
+    layout = zip_eocd_layout(path)
+    if layout is None:
         return True
-    e = tail.rfind(b"PK\x05\x06")
-    if e < 0 or e + 22 > len(tail):
-        return True
-    cd_size = int.from_bytes(tail[e + 12:e + 16], "little")
-    cd_off = int.from_bytes(tail[e + 16:e + 20], "little")
+    _, cd_size, cd_off, size = layout
     return (cd_off + cd_size) <= size
 
 

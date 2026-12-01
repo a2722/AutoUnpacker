@@ -12,7 +12,6 @@ import ctypes
 import os
 import re
 import shutil
-import struct
 import subprocess
 import time
 import uuid
@@ -25,7 +24,7 @@ from .engines import CREATE_NO_WINDOW
 from .formats import (
     PART_RE, _part_info, _volume_base, _volume_final_name, _volume_number,
     find_renamed_final_volume, is_incomplete_download, is_volume_file,
-    is_volume_name, normalize_volume_name, series_key)
+    is_volume_name, normalize_volume_name, series_key, zip_eocd_layout)
 
 
 def strip_embedded_zip(path, dest_dir):
@@ -39,27 +38,23 @@ def strip_embedded_zip(path, dest_dir):
     于是白掉进「改用 Python zipfile 重试」的长尾（实测 1.79GB 包 CPU 空转 25 分钟）。
     正确起点由 EOCD 反推：`起点 = EOCD绝对位置 - (中央目录偏移 + 中央目录大小)`
     —— 中央目录偏移同样是相对归档起点的，两者相减即得归档在文件中的真实位置。
+
+    ZIP64：经典 EOCD 的 cd_size/cd_off 是 0xFFFFFFFF 占位符（5GiB 级伪装包必现），
+    按占位符算 `start = eocd_abs - 8.5GB` 必为负 ⇒ 返回 None ⇒ 整个包无法剥离。
+    真实值改由 `formats.zip_eocd_layout` 统一解析（与漏检护栏共用一份逻辑），
+    且 ZIP64 时起点基准取 `PK\\x06\\x06` 记录的位置（不是经典 EOCD）：两者差 76
+    字节，用错基准会让副本前面多一截 junk、条目 header_offset 变负。
     """
     try:
         path = Path(path)
-        with open(path, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            if size <= 22:
-                return None
-            # EOCD 固定在归档最后 22 字节起、注释最长 65535 ⇒ 取尾部 65557 字节足够
-            f.seek(max(0, size - 65557))
-            tail = f.read()
-        eocd_rel = tail.rfind(b"PK\x05\x06")
-        if eocd_rel < 0:
+        layout = zip_eocd_layout(path)
+        if not layout:
             return None
-        eocd_abs = size - (len(tail) - eocd_rel)
-        try:
-            cd_size, cd_off = struct.unpack_from("<II", tail, eocd_rel + 12)
-        except struct.error:
+        anchor_abs, cd_size, cd_off, size = layout
+        if size <= 22:
             return None
-        # 权威起点：EOCD 绝对位置 − (中央目录偏移 + 中央目录大小)
-        start = eocd_abs - (int(cd_off) + int(cd_size))
+        # 权威起点：锚点绝对位置 − (中央目录偏移 + 中央目录大小)
+        start = int(anchor_abs) - (int(cd_off) + int(cd_size))
         if start < 0 or start >= size:
             return None
         if size - start <= 0:

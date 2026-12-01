@@ -5,6 +5,66 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.55] - 2026-12-01
+
+### 修复：ZIP64 多段伪装包漏检 / 无法剥离（5GiB 级 mp4 伪装包全不处理）
+
+同一上传者的三套「真 MP4 头 + 尾部内嵌 ZIP」（不是新加密，就是老伪装手法）：
+
+| 文件 | 大小 | 内含 |
+|---|---|---|
+| `2.mp4` | 4.51 GiB | `26.11 魂魄妖梦.jpg`（4.66 GB） |
+| `0.1.mp4` | 4.90 GiB | `0.1.jpg`（5.13 GB） |
+| `0.2.mp4` | 4.82 GiB | `0.2.jpg` |
+
+`zipfile` 都能正常列出条目，程序却连「发现压缩包」都不打。根因是 **ZIP64**：
+归档超过 4 GiB 时，经典 EOCD 把 `cd_size` / `cd_off` 写成 `0xFFFFFFFF` 占位符：
+
+- `formats._zip_eocd_within_file`（`_confirm_polyglot` 的廉价护栏）按占位符算
+  `0xFFFFFFFF + 0xFFFFFFFF = 8.59 GB > 文件 5 GB` → 判「越界」→ 整包漏检；
+- `post.strip_embedded_zip` 同样按占位符算起点 → 负数 → 返回 `None`。
+
+修复：
+
+- 新增 `formats.zip_eocd_layout()`：统一解析 EOCD 布局，占位符时改读
+  `PK\x06\x06` 记录；**ZIP64 时锚点取 ZIP64 EOCD 的位置**（不是经典 EOCD）——
+  两者差 76 字节（记录 56 + 定位符 20），用错基准会多切 76 字节 junk、条目
+  `header_offset` 变负（实测 -76）、7-Zip 直接 `rc=2`。与 CPython `zipfile`
+  内部 `concat = 定位点 - size_cd - offset_cd` 完全一致。
+- `_zip_eocd_within_file` / `strip_embedded_zip` 共用该布局，逻辑只此一份。
+- 占位符且找不到 ZIP64 记录的仍 fail-open，不误伤正常文件。
+
+真机验证：`2.mp4` / `0.1.mp4` 剥离后 7z `rc=0`、解出内层 jpg；内层 jpg 自身
+又是多段伪装 ZIP，继续按新逻辑穿透。
+
+### 修复：同名文件重新下载到同一路径后被永久跳过（既不报错也不解压）
+
+真机（同日 22:04~22:05）：`E:\test\1\261201.7z.001`（491,782,144 B）与
+`261201.7z.002`（327,183,106 B）下完后原样躺着，日志里连「发现压缩包」都没有，
+任务表也没有记录。这对文件名在 21:48/21:51 已经下载过一次（另一套内容，
+`.001` 为 444,596,224 B）并解压回收；22:04 重新下载到**同样的路径**后，
+百度清单模式（Tier-2）的 `_bt_seen` 只记路径、整个会话期不清 →
+`key in seen` → 静默 `continue`，永远不再看。
+
+修复（`watcher._baidu_poll`）：
+
+- 新增 `_bt_seen_ident`：`{watch_key: {norm_path: (size, mtime)}}`。
+- seen 命中时比身份：**大小变了**（同名重下/替换）→ 撤销记录，重新走稳定观察
+  后正常解压；**大小不变、只有 mtime 变**（索引器/杀软/`copy /b` 碰过）→ 只
+  更新记录的 mtime，绝不重走（与 Tier-1 的 `_size_changed` 同口径）。
+- 身份读不到（文件消失/被占）或从未记录过身份的：沿用旧语义跳过并补记身份，
+  使将来的大小变化仍能触发重走。
+
+### 测试
+
+- 新增 `test_polyglot_zip64_detect.py`（20 项）：ZIP64 占位符伪造、锚点必须是
+  `PK\x06\x06` 位置、副本逐字节等于真起点切片、`header_offset` 非负、假 EOCD
+  不产生坏副本、普通 ZIP64 与旧护栏不回归。
+- 新增 `test_baidu_reseen_same_path.py`（11 项）：首现观察一轮 / 已处理不重复 /
+  同路径大小变化必须重走 / 稳定后不重复 / 仅 mtime 变化不重走 / 旧内存态兼容。
+- 全量离线套件：**224** 个测试文件，4 个已知失败（`test_dead_share_flow`、
+  `test_need_code_gate`、`test_pyzip_subprocess`、`test_ui_widgets_m2`）。
+
 ## [2.2.54] - 2026-11-26
 
 ### 修复：嵌套层解压把目录层级摊平（79 个文件散在输出根，靠 `(1)(2)` 区分）

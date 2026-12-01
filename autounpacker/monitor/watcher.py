@@ -306,6 +306,9 @@ class FolderWatcher(threading.Thread):
         self._split_incomplete_retry = {}
         # 百度清单模式（Tier-2）：已处理集合 / 稳定观察 / 已告警 / 粘性记忆缓存
         self._bt_seen = {}      # {watch_key: set(norm_abs_path)}
+        # 已处理路径的身份 {watch_key: {norm_abs_path: (size, mtime)}}：
+        # 同一路径被**重新下载/替换**后要重走（见 _baidu_poll 里的重走判定）
+        self._bt_seen_ident = {}
         self._bt_probe = {}     # {watch_key: {norm_abs_path: (size, 稳定起始时间)}}
         self._bt_warned = set()
         self._bt_sticky = None  # set(norm_abs_path)，来自 toolbox.db 的粘性记忆
@@ -1122,6 +1125,7 @@ class FolderWatcher(threading.Thread):
         except Exception:
             pass
         seen = self._bt_seen.setdefault(root, set())
+        seen_ident = self._bt_seen_ident.setdefault(root, {})
         probe = self._bt_probe.setdefault(root, {})
         sticky = self._bt_sticky_set()
         now = time.time()
@@ -1131,15 +1135,35 @@ class FolderWatcher(threading.Thread):
                 if not lp or it.get("isdir"):
                     continue
                 key = self._norm_path(lp)
+                p = Path(lp)
                 if key in seen:
-                    continue
+                    # 同一路径可能被**重新下载/替换**（百度同名重下、清历史后重拉）。
+                    # 旧实现只按路径记忆：删掉再下回同一路径会被永久跳过 —— 真机
+                    # 2026-12-01，E:\test\1\261201.7z.001/.002 第二次下载（21:51 那版
+                    # 已解过并被回收）后躺在目录里既不报错也不解压，日志里连「发现
+                    # 压缩包」都没有。这里按身份（大小+mtime）判断：变了就撤销记忆
+                    # 重新走；身份读不到、或从未记录过身份，沿用旧语义（跳过，但补记
+                    # 身份，让将来的变化能触发重走）。
+                    cur_ident = self._identity_safe(p)
+                    prev_ident = seen_ident.get(key)
+                    if cur_ident is None:
+                        continue
+                    if prev_ident is None:
+                        seen_ident[key] = cur_ident
+                        continue
+                    # 只看**大小**：索引器/杀软/copy /b 只碰 mtime 不应触发重解
+                    # （与 Tier-1 的 _size_changed 同口径），mtime 仅随身份一起记录。
+                    if cur_ident[0] == prev_ident[0]:
+                        seen_ident[key] = cur_ident
+                        continue
+                    seen.discard(key)
+                    seen_ident[key] = cur_ident
                 # 只处理本监听目录内的路径（清单可能含其它监听目录的批次）
                 if not key.startswith(root + os.sep):
                     continue
                 # 只认「已下载完成」，或「我们之前处理过」的（清历史/重启后的兜底）
                 if it.get("state") != "done" and key not in sticky:
                     continue
-                p = Path(lp)
                 # 隔离区路径绝不在百度清单处理范围内（待还原副本，非下载产物）
                 if _in_quarantine(p):
                     continue
@@ -1176,6 +1200,7 @@ class FolderWatcher(threading.Thread):
                         if self._norm_path(p.parent) not in watch_roots:
                             bt.remember_sticky(p, kind="program")
                     seen.add(key)
+                    seen_ident[key] = self._identity_safe(p)
                     continue
                 # 跨目录分卷：同批次同系列的分卷散落在不同子目录时，7-Zip 在单个
                 # 目录里找不到兄弟卷。先把它们**归拢**到首卷目录（同盘=瞬间改名），
@@ -1193,6 +1218,7 @@ class FolderWatcher(threading.Thread):
                             # 归拢失败（目标同名冲突等）：放弃本套，避免死循环
                             self._bt_consolidated.add(key)
                             seen.add(key)
+                            seen_ident[key] = self._identity_safe(p)
                             continue
                         self._bt_consolidated.add(key)
                 # 交给原有处理管线（含「等分卷齐全」与「归档内部穿透」）
@@ -1203,6 +1229,7 @@ class FolderWatcher(threading.Thread):
                     probe[key] = (size, 0.0)
                     continue
                 seen.add(key)
+                seen_ident[key] = self._identity_safe(p)
                 sticky.add(key)
                 bt.remember_sticky(p)
 

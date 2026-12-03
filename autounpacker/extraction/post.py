@@ -246,20 +246,55 @@ def _stage_final_volume_set(source):
         return None
 
 
+def long_path(p):
+    """返回 Windows 长路径形式（`\\\\?\\` 前缀），让 260 字符限制失效。
+
+    Windows 的 MAX_PATH=260 是 API 层限制，**与注册表 LongPathsEnabled 无关**；
+    `\\\\?\\` 是 NT 命名空间入口，任何现代 Windows 都支持（无需改注册表/重启）。
+    真机 2026-12-03：PIXIV FANBOX 那套 rar 解出 2472 个文件，其中一个 txt 的
+    目标路径 267 字符 → `shutil.move` 报 `[Errno 2] No such file or directory`，
+    整包被判定「解压出错」（其实除这个 txt 外全解出来了）。
+
+    - 已是 `\\\\?\\`：原样返回；
+    - UNC（`\\\\\\\\server\\share`）：`\\\\?\\UNC\\server\\share...`；
+    - 其它：`\\\\?\\` + 绝对路径（abspath 顺带规范化 `..`/分隔符）；
+    - 非 Windows / 无法绝对化：原样返回（POSIX 无此限制）。"""
+    s = str(p)
+    if os.name != "nt" or s.startswith("\\\\?\\"):
+        return s
+    try:
+        s = os.path.abspath(s)
+    except (OSError, ValueError):
+        return s
+    if s.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + s[2:]
+    return "\\\\?\\" + s
+
+
+def exists_long(p):
+    """`Path.exists()` 的长路径安全版（超过 260 字符也能正确判断）。"""
+    try:
+        return os.path.exists(long_path(p))
+    except (OSError, ValueError):
+        return False
+
+
 def unique_dest_path(dest):
     """返回不覆盖已有文件的落点路径：已存在时按 `name (1).ext` 递增找空位。
 
     与提升内容（promote_extracted_content）用的 name(N) 约定一致（文件带空格
     的形式，避免与目录提升的 name(N) 混淆）。已存在同名文件时绝不 shutil.move
-    覆盖——用户放在输出目录里的同名文件必须原样保留。"""
+    覆盖——用户放在输出目录里的同名文件必须原样保留。
+    存在性判断走 `exists_long`：长路径下 `Path.exists()` 会误报 False，
+    进而选到已被占用的名字（真机 PIXIV FANBOX：267 字符的目标路径）。"""
     dest = Path(dest)
-    if not dest.exists():
+    if not exists_long(dest):
         return dest
     parent, stem, suffix = dest.parent, dest.stem, dest.suffix
     i = 1
     while True:
         cand = parent / f"{stem} ({i}){suffix}"
-        if not cand.exists():
+        if not exists_long(cand):
             return cand
         i += 1
 
@@ -359,18 +394,22 @@ def apply_post_actions(result, source, output_dir, actions):
 
 def move_result_dir(output_dir, target_dir):
     target = Path(target_dir)
-    target.mkdir(parents=True, exist_ok=True)
+    os.makedirs(long_path(target), exist_ok=True)
     moved = []
     for src in output_dir.rglob("*"):
         rel = src.relative_to(output_dir)
         dest = target / rel
-        if src.is_dir():
-            dest.mkdir(parents=True, exist_ok=True)
-        elif src.is_file():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            final = unique_dest_path(dest)
-            shutil.move(str(src), str(final))
-            moved.append(final)
+        try:
+            if src.is_dir():
+                os.makedirs(long_path(dest), exist_ok=True)
+            elif src.is_file():
+                os.makedirs(long_path(dest.parent), exist_ok=True)
+                final = unique_dest_path(dest)
+                shutil.move(long_path(src), long_path(final))
+                moved.append(final)
+        except OSError:
+            # 单个文件搬不动（超长路径/被占用）不该拖垮整批：源仍在，下一轮可重试
+            continue
     remove_empty_dirs(output_dir)
     return moved
 
@@ -379,7 +418,11 @@ def remove_empty_dirs(directory):
     directory = Path(directory)
     if not directory.exists():
         return
-    for child in directory.iterdir():
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return   # 超长路径/无权限：这一层清不掉，交给下一轮或用户，绝不影响解压
+    for child in children:
         if child.is_dir():
             remove_empty_dirs(child)
     try:
@@ -466,7 +509,7 @@ def stamp_output_now(paths, retries=3, delay=0.35):
         err = None
         for attempt in range(max(1, int(retries))):
             try:
-                os.utime(p, (now, now))
+                os.utime(long_path(p), (now, now))
                 err = None
                 break
             except OSError as e:
@@ -480,7 +523,7 @@ def stamp_output_now(paths, retries=3, delay=0.35):
             problems.append(f"{p.name}: 被占用（{err}）")
             continue
         try:
-            if not _set_created_time(p, now):
+            if not _set_created_time(long_path(p), now):
                 problems.append(f"{p.name}: 创建时间未设置")
         except Exception as e:
             problems.append(f"{p.name}: {e}")
@@ -685,10 +728,10 @@ def _merge_dir(src, dst):
     for entry in src.iterdir():
         target = dst / entry.name
         if entry.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
+            os.makedirs(long_path(target), exist_ok=True)
             _merge_dir(entry, target)
         else:
-            shutil.move(str(entry), str(target))
+            shutil.move(long_path(entry), long_path(target))
 
 
 def _is_within(path, root):
@@ -792,7 +835,7 @@ def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=F
                     i += 1
                 dest = promote_to / f"{src_dir.name}({i})"
             try:
-                shutil.move(str(src_dir), str(dest))
+                shutil.move(long_path(src_dir), long_path(dest))
                 promoted = str(dest)
             except OSError as e:
                 if hook:

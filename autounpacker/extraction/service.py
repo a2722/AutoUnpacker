@@ -23,7 +23,8 @@ from .formats import (_series_base, _volume_number, analyze_file,
                       is_split_gap_error, is_volume_file, is_volume_name,
                       should_skip_volume, spanned_zip_info)
 from .post import (_recycle_paths, _stage_rar_volumes, is_clean_success,
-                   remove_empty_dirs, strip_embedded_zip, unique_dest_path)
+                   long_path, remove_empty_dirs, strip_embedded_zip,
+                   unique_dest_path)
 
 
 CONTENT_STOP_MIN_FILES = 30
@@ -859,17 +860,24 @@ class ExtractService:
     def move_file(self, src_file, src_dir, dst_dir):
         rel = src_file.relative_to(src_dir)
         dest = dst_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        # 长路径：输出目录可能是深层嵌套（>260 字符），Path.mkdir/shutil.move
+        # 用裸路径会报 Errno 2；统一走 \\?\ 前缀（见 post.long_path）
+        os.makedirs(long_path(dest.parent), exist_ok=True)
         final = unique_dest_path(dest)
         if final != dest:
             self.emit(f"[输出] 目标同名已存在，另存为: {final.name}")
-        shutil.move(str(src_file), str(final))
+        shutil.move(long_path(src_file), long_path(final))
 
     def _check_size(self, dir_path, original_size):
         ratio_limit = self._opt_number("max_size_ratio", 100.0)
         if ratio_limit <= 0:
             return
-        total = sum(p.stat().st_size for p in dir_path.rglob("*") if p.is_file())
+        try:
+            total = sum(p.stat().st_size for p in dir_path.rglob("*") if p.is_file())
+        except OSError:
+            # 深层超长路径在 rglob 时会抛 OSError；体积检查只是安全提示，
+            # 绝不能因此把整包判失败（真机 PIXIV FANBOX 267 字符路径）。
+            return
         if original_size > 0:
             ratio = total / original_size
             if ratio > ratio_limit:
@@ -1101,15 +1109,29 @@ class ExtractService:
         return Path(dest_base) / stem
 
     def move_to_output(self, src_dir, dst_dir):
-        dst_dir.mkdir(parents=True, exist_ok=True)
+        os.makedirs(long_path(dst_dir), exist_ok=True)
+        moved = 0
+        failed = 0
+        first_err = None
         for src in src_dir.rglob("*"):
             rel = src.relative_to(src_dir)
             dest = dst_dir / rel
-            if src.is_dir():
-                dest.mkdir(parents=True, exist_ok=True)
-            elif src.is_file():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                final = unique_dest_path(dest)
-                if final != dest:
-                    self.emit(f"[输出] 目标同名已存在，另存为: {final.name}")
-                shutil.move(str(src), str(final))
+            try:
+                if src.is_dir():
+                    os.makedirs(long_path(dest), exist_ok=True)
+                elif src.is_file():
+                    os.makedirs(long_path(dest.parent), exist_ok=True)
+                    final = unique_dest_path(dest)
+                    if final != dest:
+                        self.emit(f"[输出] 目标同名已存在，另存为: {final.name}")
+                    shutil.move(long_path(src), long_path(final))
+                    moved += 1
+            except OSError as e:
+                # 单个文件搬不动（超长路径残留/被占用/权限）不该判整包失败：
+                # 真机 PIXIV FANBOX 267 字符 txt 让 2471 个已成功的文件一起背锅。
+                failed += 1
+                if first_err is None:
+                    first_err = e
+                self.emit(f"[输出] 移动失败，跳过该文件: {rel}（{e}）")
+        if failed and not moved and first_err is not None:
+            raise first_err

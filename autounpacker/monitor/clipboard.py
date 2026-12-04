@@ -379,6 +379,15 @@ class QRMonitor(threading.Thread):
         self._baseline_primed = False
         self._baseline_unread = False
         self._baseline_fail_logged = False
+        # 百度分享链接的解析队列 + 独立线程：抓分享页（单次最长 8s、失败还重试）
+        # 绝不能挡在 task_q 前面。真机 2026-12-04：连粘两条百度再粘一条 UC，
+        # UC 的「正在打开」等了半分钟——因为它排在百度抓页后面串行执行。
+        # 单 worker 串行消费，天然保留「先复制的先解析」顺序；UC/其它链接走
+        # task_q 里的快路径，立刻处理。
+        self._share_q = queue.Queue()
+        self._share_pending = set()      # 已在队列/解析中的链接（去重）
+        self._share_lock = threading.Lock()
+        self._share_worker_started = False
 
     def start(self):
         """启动轮询线程；启动前先把当前剪贴板内容记为「已见基线」（一次性）。
@@ -937,14 +946,15 @@ class QRMonitor(threading.Thread):
                 # （记录 + 投递 share_link，由主窗口按 experimental_enabled 与
                 # baidu_auto_invoke 决定是否拉起客户端），绝不打开浏览器；分享
                 # 链接是给网盘客户端下载整包用的，不是给浏览器看的网页。
-                if cfg.get("experimental_enabled") and self._handle_baidu_share(text):
-                    continue
                 # 实验性：UC 分享页（与百度链路完全独立）。同样必须**先于**打开
                 # 浏览器判定：二维码/截图里解出的 fast/drive.uc.cn 分享页要交给
                 # 内嵌窗口，绝不能丢给默认浏览器（这正是 2.2.34 漏掉的一条入口）。
                 # 双开关门控，任一关闭时行为与改动前逐字节一致。
+                # 也排在百度之前：UC 零网络，百度要抓页（见 _dispatch_baidu_share）。
                 if (cfg.get("experimental_enabled") and cfg.get("uc_web_enabled")
                         and self._handle_uc_share(text)):
+                    continue
+                if cfg.get("experimental_enabled") and self._dispatch_baidu_share(text):
                     continue
                 url = self._extract_url(text)
                 if not url:
@@ -1284,6 +1294,79 @@ class QRMonitor(threading.Thread):
         except Exception:
             return False
 
+    # ---------- 百度分享解析的异步派发（不阻塞剪贴板任务队列） ----------
+    def _share_state(self):
+        """惰性补齐分享解析所需的属性（兼容 __new__ 手工构造的测试桩）。"""
+        if not hasattr(self, "_share_q"):
+            self._share_q = queue.Queue()
+            self._share_pending = set()
+            self._share_lock = threading.Lock()
+            self._share_worker_started = False
+        return self._share_q
+
+    def _ensure_share_worker(self):
+        """惰性启动分享解析线程（只启动一次）。"""
+        self._share_state()
+        if self._share_worker_started:
+            return
+        with self._share_lock:
+            if self._share_worker_started:
+                return
+            self._share_worker_started = True
+        threading.Thread(target=self._share_worker_loop, daemon=True,
+                         name="share-resolve").start()
+
+    def _dispatch_baidu_share(self, raw):
+        """快速判定 + 入队解析百度分享链接；命中返回 True（非百度返回 False）。
+
+        只做**本地解析**（parse_share_url）判定，抓页（最长 8s、含重试）交给
+        独立线程。这样紧随其后复制的 UC 链接不会被百度抓页堵住。
+        """
+        try:
+            from .. import baidu_task as _bt
+            self._share_state()
+            url = self._extract_url(raw) or raw
+            if not _bt.parse_share_url(url):
+                return False
+            key = url
+            with self._share_lock:
+                if key in self._share_pending:
+                    return True
+                self._share_pending.add(key)
+            # 解析在途期间也算「分享输入在途」：与同步实现保持同一语义，
+            # 免得 Windows 通知那条路以为已经处理完、又拉起一次。
+            self._share_input_begin()
+            self._ensure_share_worker()
+            try:
+                self._share_q.put((key, raw))
+            except Exception:
+                with self._share_lock:
+                    self._share_pending.discard(key)
+                self._share_input_end()
+                return True
+            return True
+        except Exception:
+            return False
+
+    def _share_worker_loop(self):
+        """串行解析百度分享链接（保留「先复制先解析」的顺序）。"""
+        while True:
+            key, raw = self._share_q.get()
+            try:
+                self._handle_baidu_share(raw)
+            except Exception as e:
+                try:
+                    self.hub.log(f"分享链接解析出错: {e}")
+                except Exception:
+                    pass
+            finally:
+                try:
+                    with self._share_lock:
+                        self._share_pending.discard(key)
+                    self._share_input_end()
+                finally:
+                    self._share_q.task_done()
+
     def _handle_baidu_share(self, text):
         """2.F：百度分享链接的独立处理入口（**不受**「网址信任」限制）。
 
@@ -1460,13 +1543,16 @@ class QRMonitor(threading.Thread):
         # 传**整段原文**（raw）而非截断后的 url：分享链路要从整段里提取
         # 「提取码：XXXX」，其内部会再自行截出干净 URL 用于抓页与记录
         # （见 _handle_baidu_share）。原先传 text=url 会把提取码整段丢掉。
-        if cfg.get("experimental_enabled") and self._handle_baidu_share(raw):
-            return
         # 实验性：UC 网盘分享链接（与百度链路完全独立的两条通路，互不影响）。
         # 必须挂在「实验性总开关 + uc_web_enabled」双开关之后：任一关闭都完全
         # 不捕获，行为与改动前逐字节一致。
+        # **必须排在百度之前**：UC 只是本地解析 + 投递事件（零网络），百度要
+        # 抓分享页（8s/次）。旧顺序让 UC 排在百度抓页后面，真机 2026-12-04
+        # 连粘两条百度 + 一条 UC，UC 的开页等了半分钟。
         if (cfg.get("experimental_enabled") and cfg.get("uc_web_enabled")
                 and self._handle_uc_share(raw)):
+            return
+        if cfg.get("experimental_enabled") and self._dispatch_baidu_share(raw):
             return
         # UX-4（实验性）：pan.baidu（含 yun/eyun 子域）一律静默——不进信任询问、
         # 不抓页、不在浏览器打开。未开实验性或非百度网址时行为完全不变。

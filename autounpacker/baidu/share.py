@@ -1328,11 +1328,15 @@ def commit_download(prep, fs_ids=None, pairs=None, on_wake=None,
         #     最多 3 次（上限 4.5s）：通知已在唤起那一刻发出，这里只是静默复核，
         #     没必要再白等满 12s。
         err = None
-        for _ in range(3):
-            # 预算耗尽就不再白等复核：唤醒已发出，按既有的「超时容忍」成功返回。
-            if _deadline_hit(deadline):
-                break
-            time.sleep(1.5)
+        for _attempt in range(3):
+            # 首轮**立刻**查，不留 1.5s 空窗：唤醒已发生，客户端通常几百毫秒
+            # 内就接单；真没接单也只是静默复核失败，按「超时容忍」照样算成功。
+            # 旧实现先 sleep(1.5) 再查、连做 3 轮 = 固定 4.5s，用户侧表现为
+            # 「提交成功」到「链路完成」白等 5 秒（真机 2026-12-04 实测）。
+            if _attempt:
+                if _deadline_hit(deadline):
+                    break
+                time.sleep(0.5)
             try:
                 chk = json.loads(_get(
                     op,

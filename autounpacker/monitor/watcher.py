@@ -173,6 +173,20 @@ def _state_get(state, key, default=None):
     return state.snapshot().get(key, default)
 
 
+# 「下载器还在写」类失败的用户可见原因：不是终态，文件写完通常就能解。
+_WARM_RETRY_HINTS = (
+    "不是压缩包或已损坏",
+    "数据校验失败",
+    "文件不存在或路径无法访问",
+)
+
+
+def _need_warm_retry(err):
+    """该错误是否属于「可能只是文件还没写完」→ 值得等一会儿重试。"""
+    s = str(err or "")
+    return any(h in s for h in _WARM_RETRY_HINTS)
+
+
 def _call_volume_ready(win, fp, wc):
     """调用 `win._volume_ready` 并转发 `wc`；兼容只接受 `fp` 的旧测试桩。
 
@@ -259,6 +273,15 @@ class FolderWatcher(threading.Thread):
     SPLIT_RECHECK_INTERVAL = 10  # 跨目录分卷复查间隔(秒)：节流「全监听根 rglob」
     OFFLINE_NOTIFY_SEC = 300     # 监听目录连续离线超过 5 分钟告警一次（每段离线只发一次）
     BT_STABLE_SEC = 6    # 百度清单模式：文件大小需稳定这么久才处理（秒）
+    # 下载器「先建文件、后写内容」空窗：文件已出现在目录里但内容没写完时，7z 只能
+    # 看到半截 → 「不是压缩包或已损坏」。判据见 _download_warm（0 字节 / 变大 /
+    # 有 .crdownload 同类同伴）；HOT_WINDOW 只用于等待窗口与日志。
+    HOT_WINDOW = 90
+    # 该空窗内的可重试次数（每次 defer 交给下一轮轮询，默认 2s/轮 ≈ 最多 12s+）
+    HOT_RETRY_MAX = 8
+    # 同目录里出现这些后缀 = 还在下载（Chrome/Edge/网盘客户端/浏览器另存为）
+    HOT_SUFFIXES = (".crdownload", ".part", ".opdownload", ".downloading",
+                    ".partial", ".!ut")
     BT_PROGRAM_EXT = {".exe", ".dll", ".bat", ".cmd", ".lnk", ".msi", ".sys",
                       ".scr", ".com", ".ocx"}
     # 百度清单模式：目录内程序文件至少这么多才判「疑似程序目录」（单个 .exe 不判，
@@ -314,6 +337,11 @@ class FolderWatcher(threading.Thread):
         self._bt_sticky = None  # set(norm_abs_path)，来自 toolbox.db 的粘性记忆
         self._bt_consolidated = set()  # 已归拢（或已放弃）的跨目录分卷首卷：不再重复归拢
         self._out_warned = set()  # 已提示过「输出目录与监听根重叠」的路径
+        # 「下载器空窗」重试计数 {abs_path: 次数}：文件还在写时解失败 → defer 重试，
+        # 到上限才按真失败处理（见 _download_warm）。
+        self._hot_retry = {}
+        # 上一轮看到的大小 {abs_path: (size, mtime)}：用于判断「还在增长」
+        self._hot_sig = {}
         # P1-14（选项 D）磁盘空间闸门：已发过「空间不足」提醒的监听目录 norm_path。
         # 低空间期间同一目录只记一次日志 / 发一次通知；空间恢复后清除并记一次
         # 「恢复」，重新武装下一次提醒（见 _disk_space_ok）。
@@ -2207,8 +2235,19 @@ class FolderWatcher(threading.Thread):
                              or result.get("split_incomplete"))):
                 self._lock_retry.pop(abs_fp, None)
                 self._split_incomplete_retry.pop(abs_fp, None)
+                self._hot_retry.pop(abs_fp, None)
                 db.update_task_state(tid, "done", finished_at=int(time.time()),
                                      output_dir=(result.get("promoted_dir") or out_dir))
+                # 同源文件早先的「失败」行（下载器空窗导致的假失败/手动重试）
+                # 在本次成功后一律清掉，队列里不再留一条「明明解开了却显示失败」。
+                try:
+                    _cleared = db.clear_failed_siblings(_src_dir, name, keep_id=tid)
+                    if _cleared:
+                        self.hub.log(
+                            f"已清理 {_cleared} 条同源文件的旧失败记录（本次成功）")
+                        _tasks_changed(self.hub)
+                except Exception:
+                    pass
                 _tasks_changed(self.hub)
                 self._set_dir_state(wc.get("path"), "listening", name=name)
                 msg = f"{name} 完成，穿透 {result['depth_reached']} 层，共 {len(result['extracted_files'])} 个文件"
@@ -2265,6 +2304,31 @@ class FolderWatcher(threading.Thread):
                         except Exception:
                             pass
                     return "defer"
+                # 下载器空窗：文件已出现但内容还没写完（Chrome/Edge 另存为先在
+                # 目录里建出文件名、随后才把内容落齐；真机 2026-12-03 两套 rar
+                # 都栽在这里）。此刻 7z 只看到半截 →「不是压缩包或已损坏」。
+                # 这不是终态失败：文件还「热」（刚写完/还在长/同目录有
+                # .crdownload 同伴）就按有界重试处理，不落失败记录、不弹通知。
+                if (_need_warm_retry(err) and self._download_warm(fp)):
+                    _hc = self._hot_retry.get(abs_fp, 0) + 1
+                    if _hc <= self.HOT_RETRY_MAX:
+                        self._hot_retry[abs_fp] = _hc
+                        self.hub.log(
+                            f"{name} 可能仍在写入（下载器尚未落盘完整），"
+                            f"稍后重试（{_hc}/{self.HOT_RETRY_MAX}）")
+                        db.update_task_state(tid, "queued",
+                                             error="文件可能仍在写入，稍后重试")
+                        _tasks_changed(self.hub)
+                        self._set_dir_state(wc.get("path"), "waiting", name=name)
+                        self.traced.pop(abs_fp, None)
+                        if record is not None:
+                            try:
+                                deletion_trail.save_records(
+                                    [r for r in deletion_trail.load_records()
+                                     if r.get("id") != record["id"]])
+                            except Exception:
+                                pass
+                        return "defer"
                 # 分卷可能仍未到齐（7-Zip 可能报 Missing volume，也可能因
                 # 密码错误/损坏掩盖缺卷）。只要按大小判断尚未到齐，本轮失败
                 # 就不算数：撤销记录与追踪，下轮重新检查，等尾卷到齐后再解压。
@@ -2339,6 +2403,7 @@ class FolderWatcher(threading.Thread):
                                 pass
                         return "defer"
                     self._lock_retry.pop(abs_fp, None)
+                self._hot_retry.pop(abs_fp, None)
                 # 终态写入用**原子守卫**：仅当任务仍在 queued/extracting 时才写。
                 # 用户在解压中点了「忽略 / 从队列移除」→ 任务已是 done/canceled，
                 # 这里绝不能再把它改成 failed（真机竞态：人工判定被解压线程覆盖），
@@ -2566,6 +2631,52 @@ class FolderWatcher(threading.Thread):
                          f"（等待 {sibling_name}）")
         except Exception:
             pass
+
+    def _download_warm(self, fp):
+        """源文件是否「刚出现、可能还在写」—— 下载器空窗判定（绝不抛异常）。
+
+        真机 2026-12-03：Chrome 下载的 `合集8699_1204_211615.rar` 在文件出现后
+        还要过一会儿内容才落齐，程序正好在这个空窗里解了一次 → 7z 只看到半截
+        → 「不是压缩包或已损坏」；几秒后同样的文件其实能正常解，队列里却留下
+        一条失败的记录。
+
+        判定（任一成立即视为「热」）：
+          1) 文件是 0 字节（下载器只建了名字，内容还没落盘）；
+          2) 与上一轮记录的大小不同（还在增长）；
+          3) 同目录存在 `.crdownload/.part/.downloading/...` 同伴（还在下）。
+        刻意**不看 mtime**：索引器/杀软随手碰一下 mtime，不该让真损坏的包反复重试。
+        """
+        try:
+            key = self._norm_path(fp)
+            st = fp.stat()
+            size, mtime = st.st_size, st.st_mtime
+            prev = self._hot_sig.get(key)
+            self._hot_sig[key] = (size, mtime)
+            # 0 字节 = 下载器刚建出文件名（真机失败行 file_size=0）。
+            if size == 0:
+                return True
+            # 和上轮相比长大了 = 还在写。
+            if prev is not None and prev[0] != size:
+                return True
+            low = fp.name.lower()
+            base = low
+            for suffix in self.HOT_SUFFIXES:
+                if low.endswith(suffix):
+                    base = low[: -len(suffix)]
+                    break
+            for sib in fp.parent.iterdir():
+                try:
+                    if not sib.is_file():
+                        continue
+                except OSError:
+                    continue
+                s_low = sib.name.lower()
+                for suffix in self.HOT_SUFFIXES:
+                    if s_low.endswith(suffix) and s_low[: -len(suffix)] == base:
+                        return True
+        except Exception:
+            return False
+        return False
 
     def _split_recheck(self, fp, wc):
         """跨目录分卷等待期复查（由 _handle 的等待捷径调用，每 SPLIT_RECHECK_INTERVAL

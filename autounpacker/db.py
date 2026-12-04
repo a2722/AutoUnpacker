@@ -864,6 +864,50 @@ def delete_task(task_id):
         return False
 
 
+def clear_failed_siblings(source_dir, file_name, keep_id=None):
+    """删掉同一源文件（同目录 + 同名）的**旧失败**任务行，返回删除条数。
+
+    场景：下载器（Chrome/Edge 另存为等）先建出文件、后写内容，程序在「文件已
+    出现但还没写完」的空窗里解了一次 → 报「不是压缩包或已损坏」并落一条 failed；
+    几秒后同一个文件重试成功。若不清掉，队列里会永远留一条「失败」记录，看起来
+    像程序能解却没解好（真机 2026-12-03：合集8699_1204_211615.rar / 8710）。
+
+    只删同目录同名、state IN ('failed','canceled') 的行（默认保留当前刚成功的这条）。
+    canceled 也删：那种「重试/忽略」留下的行与 failed 一样会让队列里出现
+    「明明解开了却显示失败/已取消」的错觉。
+    连同它们的日志索引一起删，避免「该任务日志」里留下孤儿记录。
+    任何异常都不抛。
+    """
+    try:
+        name = str(file_name or "")
+        if not name:
+            return 0
+        want = _norm_path_key(source_dir)
+        keep = int(keep_id or 0)
+    except Exception:
+        return 0
+    removed = 0
+    try:
+        with _lock:
+            conn = _connect()
+            try:
+                cur = conn.execute(
+                    "SELECT id, source_dir FROM tasks "
+                    "WHERE file_name = ? AND state IN ('failed','canceled')", (name,))
+                ids = [int(tid) for tid, src in cur.fetchall()
+                       if _norm_path_key(src) == want and int(tid) != keep]
+                for tid in ids:
+                    conn.execute("DELETE FROM log_index WHERE task_id = ?", (tid,))
+                    conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+                conn.commit()
+                removed = len(ids)
+            finally:
+                conn.close()
+    except Exception:
+        return 0
+    return removed
+
+
 def prune_tasks(limit=500):
     """只保留最新 limit 条终态任务，返回删除行数；非终态行永不删除。
 

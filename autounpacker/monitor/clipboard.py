@@ -1589,7 +1589,12 @@ class QRMonitor(threading.Thread):
                 tmp = f.name
             texts = self._decode_qr_file(tmp)
             if texts:
-                self.hub.log(f"网址是二维码图片，解码: {texts[0][:60]}")
+                # 必须把**来源网址**一起记下来：旧日志只有解码结果，用户复制
+                # IPFS/CDN 图片链接时（真机 2026-12-05 00:18:53：
+                # gateway.pinata.cloud/ipfs/... 里是二维码图，解出百度分享链接）
+                # 日志里根本看不到那条原始链接，会误以为程序没收到/没处理。
+                _src = text if len(text) <= 120 else text[:117] + "..."
+                self.hub.log(f"网址是二维码图片（{_src}），解码: {texts[0][:60]}")
             self._handle_decoded_texts(texts)
         except Exception as e:
             self.hub.log(f"网址图片解码失败: {e}")

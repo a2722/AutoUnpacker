@@ -5,6 +5,91 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.62] - 2026-12-07
+
+> 本次小版本按「改动文件数」累加：v2.2.55 + 7 个源文件。共 7 组修复。
+
+### 修复：输出路径超过 260 字符（MAX_PATH）导致整包报「解压出错」
+
+深层嵌套包解出后，目标文件路径可能超过 Windows 的 260 字符上限：
+目录 247 字符 + 文件名 19 = 267 → `shutil.move` 报 `[Errno 2]`，整包被判失败
+（其余文件其实都搬成功了）。
+
+- 新增 `post.long_path()`：`\\?\` 前缀（NT 命名空间入口，无需改注册表/重启；
+  UNC 走 `\\?\UNC\...`），`exists_long()` 做长路径安全的存在性判断。
+- `move_to_output` / `move_file` / `move_result_dir` / `_merge_dir` / 提升移动
+  全部改走 `long_path`；`unique_dest_path` 用 `exists_long`（避免选到已占用名字）。
+- 单文件 `OSError` 改为「记日志、跳过、继续」，只有全部失败才抛出。
+- `remove_empty_dirs` / `stamp_output_now` / `_check_size` 对长路径容错。
+
+### 修复：输出子路径超长时统计不出产出（明明解出来了却判「未产出」）
+
+输出目录本身 241 字符、里面的文件 297/309 字符时，`rglob` 能列出条目但
+`p.is_file()`（裸路径 `os.stat`）返回 False → 产出数成 0 → 回退 + 保留源文件。
+
+- 新增 `post.walk_files()`：`os.scandir(long_path(...))` 递归 + DirEntry 句柄判定；
+  `service` 的 `final_files` / `_check_size`、`post` 的 `remove_empty_dirs` /
+  `_dir_has_files` 全部改用它。
+
+### 修复：零产出被记成「完成」（文件原样躺着、再也不会重试）
+
+整条链路跑完但输出目录 0 个文件（典型：内层 zip 需要密码没解开）时，
+`success=True` + `extracted_files=[]` + `error=None`，watcher 的完成闸门没走
+`is_clean_success`，于是任务记为 done、文件保留、不再重试。
+
+- `service`：零产出 → `success=False`、`incomplete=True`、带可读原因。
+- `watcher`：完成闸门改用 `is_clean_success(result)`；失败分支缺原因时补文案。
+
+### 修复：下载器「先建文件后写内容」空窗导致的假失败（失败记录还会一直留着）
+
+下载器（Chrome「另存为」直接写目标文件名）会先建出 0 字节文件、随后才写入，
+此间解压必然「不是压缩包或已损坏」；失败行 file_size=0，几秒后同名文件其实能解。
+
+- 新增 `_download_warm()`：0 字节 / 与上轮相比变大 / 同目录有
+  `.crdownload/.part/.downloading` 同伴 → 判定「还在写」，错误按有界重试处理
+  （不落失败记录、不弹通知）；刻意不看 mtime（杀软碰时间戳不该触发重试）。
+- 成功后 `db.clear_failed_siblings()` 删掉同目录同名的 failed/canceled 历史行
+  （连同日志索引），队列里不再出现「明明解开了却显示失败」。
+
+### 优化：分享链路阻塞 UC 链接 + 百度拉起尾部白等 4.5 秒
+
+连粘两条百度链接再粘一条 UC 链接时，UC 的网页要等半分钟才开：剪贴板只有
+一个工作线程，`_handle_baidu_share` 的抓页（timeout 8s）同步阻塞在后面。
+
+- 新增 `_dispatch_baidu_share()`：只做本地判定，抓页交给独立单线程队列，
+  立即返回；同链接去重，解析在途仍计入「分享输入在途」。
+- `_maybe_process_url` / `_handle_decoded_texts`：**UC 先判**（零网络）再派发百度。
+- `commit_download` 复核循环：首轮立刻查、其后最多 2×0.5s（旧为固定 4.5s）。
+
+### 修复：网址本身是二维码图片时，日志不记来源网址
+
+IPFS/CDN 图片链接里是二维码时，日志只有「网址是二维码图片，解码: …」，看不到
+来源网址，用户误以为程序没收到。
+
+- 日志改为「网址是二维码图片（<来源网址>），解码: <内容>」，超长截断。
+
+### 修复：同一文件被并发解压两次 → 两个 7-Zip 抢输出文件
+
+手动重试与监听重扫同时触发同一个 8.4GB 包，第二个 7-Zip 想覆盖第一个正在读的
+7.7GB zip → `Cannot delete output file`，重试只隔 2 秒，整包判失败。
+
+- `ExtractService` 增加进程内「同一源文件在途」集合 + `extraction_in_flight()`；
+  重复触发直接返回 busy，不再开第二个 7-Zip。
+- `watcher` 在建任务行之前预检，命中即 defer；busy 结果进失败分支也只记一行、
+  任务标 canceled。
+- 大文件（≥256MB）输出文件被占用改为 15s/60s/180s 退避，退避期间直接 defer；
+  小文件保持原节奏。
+
+### 测试
+
+- 新增：`test_polyglot_zip64_detect`（20）、`test_baidu_reseen_same_path`（11）、
+  `test_download_warm_retry`（21）、`test_share_async_dispatch`（11）、
+  `test_qr_url_source_log`（5）、`test_long_path_move`（12）、
+  `test_zero_output_not_success`（13）、`test_long_path_output_count`（9）、
+  `test_no_duplicate_extract`（10）。
+- 全量离线套件：**231** 个测试文件，4 个已知失败（`test_dead_share_flow`、
+  `test_need_code_gate`、`test_pyzip_subprocess`、`test_ui_widgets_m2`）。
+
 ## [2.2.55] - 2026-12-01
 
 ### 修复：ZIP64 多段伪装包漏检 / 无法剥离（5GiB 级 mp4 伪装包全不处理）

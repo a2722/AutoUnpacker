@@ -838,10 +838,18 @@ class ExtractService:
             except Exception:
                 final_files = []
         _first = self.layer_records[0] if self.layer_records else {}
+        # 零产出：整条链路跑完但输出目录里一个文件都没有（典型：内层 zip 需要
+        # 密码却没解开、或分卷被截断）。这不是成功——必须带一句可读的 error，
+        # 否则上层只能拿到 error=None，队列/日志都说不清为什么没解出来
+        # （真机 2026-12-07 13:10:43：穿透 2 层、0 个文件、已回退、源文件保留）。
+        _zero_out = not final_files
         return {
-            "task_id": task_id, "success": True,
+            "task_id": task_id, "success": not _zero_out,
+            "incomplete": bool(_zero_out),
             "depth_reached": len(self.layer_records),
             "extracted_files": final_files,
+            "error": ("解压未完成（未产出任何文件，可能密码未解开或归档不完整）"
+                      if _zero_out else None),
             "used_password": _first.get("used_password"),
             # 顶层「是否真的用到密码」取自与 used_password 同一层（第 1 层），
             # 供 extract_one 据此只记录真实命中，杜绝未加密包误报。

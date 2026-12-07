@@ -2230,7 +2230,17 @@ class FolderWatcher(threading.Thread):
                 self.hub.log(_p_line)
             if (result or {}).get("post_error"):
                 self.hub.log(f"[后处理] 失败: {result['post_error']}")
-            if (result and result["success"]
+            # 必须与后处理同一口径（is_clean_success）：零产出（显式空清单）也
+            # 不算成功。旧实现只看 success/incomplete/failed_layers/split_incomplete，
+            # 于是「穿透 2 层但 0 个文件 + 已回退 + 已保留源文件」被记成 done，
+            # 队列里看着像成功、文件却原样躺着，再也不会重试（真机 2026-12-07
+            # 13:10:43：内层 zip 需密码，没解开 → 0 文件）。
+            _clean = False
+            try:
+                _clean = bool(smart_extract.is_clean_success(result))
+            except Exception:
+                _clean = bool(result and result.get("success"))
+            if (result and _clean
                     and not (result.get("incomplete") or result.get("failed_layers")
                              or result.get("split_incomplete"))):
                 self._lock_retry.pop(abs_fp, None)
@@ -2262,7 +2272,8 @@ class FolderWatcher(threading.Thread):
                                  else result["extracted_files"])
                 self._trace_produced(trace_targets, wc)
             else:
-                err = (result or {}).get("error") or "未知错误"
+                err = ((result or {}).get("error")
+                       or "解压未完成（未产出任何文件，可能密码未解开或归档不完整）")
                 # 分卷未到齐/链不完整（首卷拼出的载荷不是有效归档、缺兄弟分卷）：
                 # 不是终态失败——源文件与分卷原样保留，撤销记录与追踪，任务回
                 # 等待态，等分卷补齐后重试（保持既有 queued 重试语义）。

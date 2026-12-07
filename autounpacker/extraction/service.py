@@ -24,7 +24,7 @@ from .formats import (_series_base, _volume_number, analyze_file,
                       should_skip_volume, spanned_zip_info)
 from .post import (_recycle_paths, _stage_rar_volumes, is_clean_success,
                    long_path, remove_empty_dirs, strip_embedded_zip,
-                   unique_dest_path)
+                   unique_dest_path, walk_files)
 
 
 CONTENT_STOP_MIN_FILES = 30
@@ -831,12 +831,9 @@ class ExtractService:
         # 不变、增量为空，会把正常的重复解压误判成零产出（实测踩到，见
         # test_hit_count_gate C1）。零产出防线改由 is_clean_success 的
         # 「显式空清单即不算成功」承担（见 post.py）。
-        final_files = []
-        if output_dir.exists():
-            try:
-                final_files = [p for p in output_dir.rglob("*") if p.is_file()]
-            except Exception:
-                final_files = []
+        # 长路径安全枚举：子路径超过 260 时 rglob + is_file() 会把文件静默漏掉
+        # （真机 2026-12-07：目录 241 字符、文件 297 字符 → 数出 0 个）。
+        final_files = walk_files(output_dir) if output_dir.exists() else []
         _first = self.layer_records[0] if self.layer_records else {}
         # 零产出：整条链路跑完但输出目录里一个文件都没有（典型：内层 zip 需要
         # 密码却没解开、或分卷被截断）。这不是成功——必须带一句可读的 error，
@@ -881,7 +878,7 @@ class ExtractService:
         if ratio_limit <= 0:
             return
         try:
-            total = sum(p.stat().st_size for p in dir_path.rglob("*") if p.is_file())
+            total = sum(p.stat().st_size for p in walk_files(dir_path))
         except OSError:
             # 深层超长路径在 rglob 时会抛 OSError；体积检查只是安全提示，
             # 绝不能因此把整包判失败（真机 PIXIV FANBOX 267 字符路径）。

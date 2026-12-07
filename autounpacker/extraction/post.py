@@ -271,6 +271,42 @@ def long_path(p):
     return "\\\\?\\" + s
 
 
+def walk_files(root):
+    """长路径安全的递归文件枚举（MAX_PATH 不生效）。
+
+    为什么需要：Path.rglob("*") 在**父目录本身没超长、但子路径超长**时，
+    scandir 能列出条目，随后 p.is_file() 走的是裸路径 os.stat → 返回 False，
+    文件被静默漏掉。真机 2026-12-07 16:29：输出目录 241 字符、里面两个 mp4 的
+    路径 297 字符，rglob 数出 0 个文件 → 整包被判「未产出任何文件」→ 回退 +
+    源文件保留（其实两个文件已经成功搬进去了）。
+    这里改用 os.scandir(long_path(...))，用 DirEntry 句柄判断类型，并对每个
+    子目录同样加前缀递归。返回的是普通（未加前缀）Path 列表，调用方按需再
+    long_path 包裹；异常一律跳过，绝不抛。"""
+    out = []
+    stack = [str(root)]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(long_path(cur))
+        except (OSError, ValueError):
+            continue
+        try:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(str(e.path))
+                    elif e.is_file(follow_symlinks=False):
+                        out.append(Path(e.path))
+                except OSError:
+                    continue
+        finally:
+            try:
+                it.close()
+            except Exception:
+                pass
+    return out
+
+
 def exists_long(p):
     """`Path.exists()` 的长路径安全版（超过 260 字符也能正确判断）。"""
     try:
@@ -419,28 +455,32 @@ def remove_empty_dirs(directory):
     if not directory.exists():
         return
     try:
-        children = list(directory.iterdir())
-    except OSError:
+        with os.scandir(long_path(directory)) as it:
+            children = [Path(e.path) for e in it if _dirent_is_dir(e)]
+    except (OSError, ValueError):
         return   # 超长路径/无权限：这一层清不掉，交给下一轮或用户，绝不影响解压
     for child in children:
-        if child.is_dir():
-            remove_empty_dirs(child)
+        remove_empty_dirs(child)
     try:
         directory.rmdir()
     except OSError:
         pass
 
 
+def _dirent_is_dir(entry):
+    try:
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
 def _dir_has_files(directory):
     """目录树里是否还有文件：有返回 True。只读、短路；异常按「有文件」保守处理
     （保守=宁可把它当有内容的目录继续回收，也绝不原地删掉可能还有内容的目录）。"""
     try:
-        for p in Path(directory).rglob("*"):
-            if p.is_file():
-                return True
-    except OSError:
+        return bool(walk_files(directory))
+    except Exception:
         return True
-    return False
 
 
 def _set_created_time(path, ts):

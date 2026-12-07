@@ -342,6 +342,7 @@ class FolderWatcher(threading.Thread):
         self._hot_retry = {}
         # 上一轮看到的大小 {abs_path: (size, mtime)}：用于判断「还在增长」
         self._hot_sig = {}
+        self._inflight_wait_log = {}  # 已在解压中的日志节流 {abs_path: ts}
         # P1-14（选项 D）磁盘空间闸门：已发过「空间不足」提醒的监听目录 norm_path。
         # 低空间期间同一目录只记一次日志 / 发一次通知；空间恢复后清除并记一次
         # 「恢复」，重新武装下一次提醒（见 _disk_space_ok）。
@@ -2049,6 +2050,24 @@ class FolderWatcher(threading.Thread):
         # 跳过分卷逻辑，按完整压缩包处理（extract_one 里会规范化后缀）
         if smart_extract.is_fake_volume_name(fp):
             self.hub.log(f"文件名像分卷但内容是完整压缩包（改后缀迷惑）: {name}")
+        # 上次「输出文件被占用」→ 还没到退避时间：直接 defer，不再白跑一次解压
+        # （8GB 包重解一次几分钟，2 秒后重试纯属浪费；真机 2026-12-07 17:12）。
+        _lr = self._lock_retry.get(self._norm_path(fp))
+        if isinstance(_lr, dict) and time.time() < _lr.get("next", 0.0):
+            self._set_dir_state(wc.get("path"), "waiting", name=name)
+            return "defer"
+        # 同一源文件已在解压中（手动重试 / 监听重扫 / 拖放可能同时触发）：
+        # 再开一次会让两个 7-Zip 抢同一个输出文件（真机 2026-12-07 17:12
+        # Cannot delete output file : 另一个程序正在使用此文件）。这里提前
+        # 跳过、连任务行都不建，等那一轮结束再说。
+        try:
+            _inflight_fn = getattr(smart_extract, "extraction_in_flight", None)
+            if callable(_inflight_fn) and _inflight_fn(fp):
+                self._note_inflight_wait(fp)
+                self._set_dir_state(wc.get("path"), "waiting", name=name)
+                return "defer"
+        except Exception:
+            pass
         # 文件可能仍在被下载器写入：百度网盘/IDM 多线程下载合并碎片时
         # 直接独占写入目标文件（无 .downloading 后缀），此时 7-Zip 打不开
         #（报"另一个程序正在使用此文件"）。尝试以追加写模式打开，失败即
@@ -2272,6 +2291,16 @@ class FolderWatcher(threading.Thread):
                                  else result["extracted_files"])
                 self._trace_produced(trace_targets, wc)
             else:
+                # 被「同一文件正在解压」挡回来的重复触发：不是失败，静默收尾。
+                if (result or {}).get("busy"):
+                    self.hub.log(f"{name} 已在另一处解压中，跳过本次重复触发（不记失败）")
+                    db.update_task_state_if_open(
+                        tid, "canceled",
+                        error="重复触发（同一文件正在解压中）",
+                        finished_at=int(time.time()))
+                    _tasks_changed(self.hub)
+                    self._set_dir_state(wc.get("path"), "waiting", name=name)
+                    return "defer"
                 err = ((result or {}).get("error")
                        or "解压未完成（未产出任何文件，可能密码未解开或归档不完整）")
                 # 分卷未到齐/链不完整（首卷拼出的载荷不是有效归档、缺兄弟分卷）：
@@ -2397,10 +2426,26 @@ class FolderWatcher(threading.Thread):
                         or "进程无法访问" in err
                         or "another process is using" in err
                         or "being used by another process" in err):
-                    cnt = self._lock_retry.get(abs_fp, 0) + 1
+                    _lr2 = self._lock_retry.get(abs_fp)
+                    cnt = (int(_lr2.get("cnt", 0)) if isinstance(_lr2, dict)
+                           else int(_lr2 or 0)) + 1
                     if cnt <= 3:
-                        self._lock_retry[abs_fp] = cnt
-                        self.hub.log(f"{name} 输出文件被占用（{cnt}/3），稍后自动重试: {err[:120]}")
+                        # GB 级包才做长退避（占用方通常是杀软在扫新文件，2 秒后重解
+                        # 一次 8GB 纯属白跑）；小包保持原来「下一轮就重试」的节奏。
+                        _big = False
+                        try:
+                            _big = fp.stat().st_size >= (256 << 20)
+                        except OSError:
+                            _big = False
+                        if _big:
+                            _delay = (15, 60, 180)[min(cnt, 3) - 1]
+                            self._lock_retry[abs_fp] = {"cnt": cnt,
+                                                        "next": time.time() + _delay}
+                            _extra = f"，{_delay}s 后自动重试"
+                        else:
+                            self._lock_retry[abs_fp] = cnt
+                            _extra = "，稍后自动重试"
+                        self.hub.log(f"{name} 输出文件被占用（{cnt}/3）{_extra}: {err[:120]}")
                         db.update_task_state(tid, "queued", error="输出文件被占用，稍后重试")
                         _tasks_changed(self.hub)
                         self._set_dir_state(wc.get("path"), "waiting", name=name)
@@ -2640,6 +2685,19 @@ class FolderWatcher(threading.Thread):
             self._dl_wait_sig[key] = (sibling_name, now)
             self.hub.log(f"同系列文件仍在下载，暂不解压: {fp.name}"
                          f"（等待 {sibling_name}）")
+        except Exception:
+            pass
+
+    def _note_inflight_wait(self, fp):
+        """已在解压中的等待日志节流（每文件 60s 一条），绝不抛异常。"""
+        try:
+            key = self._norm_path(fp)
+            now = time.time()
+            last = self._inflight_wait_log.get(key, 0.0)
+            if now - last < 60.0:
+                return
+            self._inflight_wait_log[key] = now
+            self.hub.log(f"同一文件正在解压中，跳过本次重复触发: {fp.name}")
         except Exception:
             pass
 

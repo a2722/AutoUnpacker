@@ -9,6 +9,7 @@
 import os
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 from collections import deque
@@ -25,6 +26,29 @@ from .formats import (_series_base, _volume_number, analyze_file,
 from .post import (_recycle_paths, _stage_rar_volumes, is_clean_success,
                    long_path, remove_empty_dirs, strip_embedded_zip,
                    unique_dest_path, walk_files)
+
+
+# 同一源文件是否正在解压（跨线程/跨入口共享）：手动重试、监听重扫、拖放可能同时
+# 触发同一个文件，两个 7-Zip 抢同一个输出文件 → 真机 2026-12-07 17:12：
+# Cannot delete output file : 另一个程序正在使用此文件，整包被判失败。
+_INFLIGHT = set()
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _inflight_key(source):
+    try:
+        return str(Path(source).resolve()).lower()
+    except Exception:
+        return ""
+
+
+def extraction_in_flight(source):
+    """该源文件当前是否已有解压在进行（供调用方提前跳过重复触发）。"""
+    key = _inflight_key(source)
+    if not key:
+        return False
+    with _INFLIGHT_LOCK:
+        return key in _INFLIGHT
 
 
 CONTENT_STOP_MIN_FILES = 30
@@ -147,6 +171,26 @@ class ExtractService:
         return False
 
     def extract(self, task):
+        key = _inflight_key(task.get("source_path"))
+        if key:
+            with _INFLIGHT_LOCK:
+                if key in _INFLIGHT:
+                    self.emit("[输出] 同一文件正在解压中，跳过本次重复触发")
+                    return {"task_id": task.get("task_id"), "success": False,
+                            "busy": True, "incomplete": False,
+                            "depth_reached": 0, "extracted_files": [],
+                            "used_password": None, "layer_records": [],
+                            "logs": list(self.logs),
+                            "error": "同一文件正在解压中（跳过重复触发）"}
+                _INFLIGHT.add(key)
+        try:
+            return self._extract_locked(task)
+        finally:
+            if key:
+                with _INFLIGHT_LOCK:
+                    _INFLIGHT.discard(key)
+
+    def _extract_locked(self, task):
         self.temp_root = self._temp_root_for(task.get("output_dir"))
         self.stage_dirs = []
         self.consumed_span_volumes = []

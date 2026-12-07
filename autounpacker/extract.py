@@ -98,7 +98,7 @@ from .extraction.post import (  # noqa: F401
     strip_embedded_zip, unique_dest_path)
 from .extraction.service import (  # noqa: F401
     CONTENT_STOP_MIN_BUCKETS, CONTENT_STOP_MIN_FILES, CONTENT_STOP_MIN_SMALL,
-    ExtractService, looks_like_complete_content)
+    ExtractService, extraction_in_flight, looks_like_complete_content)
 
 # C8：解压失败且输出目录「解压前已含用户内容」（was_empty=False）时写入的
 # 「未完成」标记文件名。非空目录绝不回收/删除用户内容，只落一个可读标记。

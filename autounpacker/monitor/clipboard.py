@@ -1142,13 +1142,32 @@ class QRMonitor(threading.Thread):
             self.hub.log(f"二维码图片暂存失败: {e}")
             return []
         try:
-            return self._decode_qr_file(tmp)
+            texts = self._decode_qr_file(tmp)
+            if not texts:
+                # 全引擎都没解出来：把这张图留一份到最后一次失败的位置，下次排查
+                # 不用靠复现（真机 2026-12-12 19:58 的图随临时文件一起被删了，
+                # 只能靠猜）。只保留最近一张，覆盖写，不累积。
+                self._keep_qr_fail_image(tmp)
+            return texts
         finally:
             if tmp:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+    def _keep_qr_fail_image(self, path):
+        """解码全失败时留一份图片副本（logs/qr_fail_last.png），供排查用。
+
+        刻意不记日志：剪贴板里每张「不含二维码的截图」都会走到这里，记日志会
+        刷屏。只保留最近一张（覆盖写），需要时去 logs 目录拿。"""
+        try:
+            import shutil
+            logs = str(paths.LOGS_DIR)
+            os.makedirs(logs, exist_ok=True)
+            shutil.copyfile(path, os.path.join(logs, "qr_fail_last.png"))
+        except Exception:
+            pass
 
     def _qr_deps_ready(self):
         """解码引擎（cv2 / pyzbar）依赖是否可用；缺失时关闸并「只记一条」日志。
@@ -1213,6 +1232,19 @@ class QRMonitor(threading.Thread):
                 out = proc.stdout.decode("utf-8", "replace")
             except Exception:
                 out = ""
+            # 引擎级诊断：某个引擎内部抛异常时子进程会带 __DIAG_ERR__ 回来。每进程
+            # 只记一条（真机 2026-12-12 19:58 只看到一句「解码失败: '0.0' is 0」，
+            # 分不清是哪个引擎炸的，也看不出其它引擎其实没跑）。
+            try:
+                err_lines = (proc.stderr or b"").decode(
+                    "utf-8", "replace").splitlines()
+            except Exception:
+                err_lines = []
+            diag = [ln.replace("__DIAG_ERR__", "").strip()
+                    for ln in err_lines if "__DIAG_ERR__" in ln]
+            if diag and not _mark_once("_QR_ENGINE_ERR_LOGGED"):
+                self.hub.log("二维码部分引擎异常（已自动改用其它引擎）: "
+                             + " ; ".join(diag)[:300])
             return [ln.strip() for ln in out.splitlines() if ln.strip()]
         finally:
             self.hub.qr_end_decode()

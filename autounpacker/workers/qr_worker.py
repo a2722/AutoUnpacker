@@ -40,16 +40,27 @@ def main():
     except Exception as e:
         print(f"__OPEN_ERROR__ {e}", file=sys.stderr)
         return 3
+    diag = {}
     try:
         try:
             from autounpacker.qr_decode import decode_qr_image
         except ImportError:
             # 独立脚本 / 源码运行：包不可导入时退回顶层 qr_decode（sys.path hack 兜底）。
             from qr_decode import decode_qr_image
-        results = decode_qr_image(image)
+        try:
+            results = decode_qr_image(image, diag=diag)
+        except TypeError:
+            # 老版本 qr_decode 没有 diag 参数：退回两参调用，功能不受影响。
+            results = decode_qr_image(image)
     except Exception as e:
         print(f"__DECODE_ERROR__ {e}", file=sys.stderr)
         return 4
+    # 引擎级诊断（逐个引擎已隔离，抛异常不会中断解码）：父进程据此记一行，
+    # 下次再出「某个引擎炸了」时不用猜是哪一个（真机 2026-12-12 19:58 就吃过）。
+    errs = diag.get("errors") or []
+    if errs:
+        joined = " | ".join("%s: %s" % (a, b) for a, b in errs[:4])
+        print("__DIAG_ERR__ " + joined.replace("\n", " "), file=sys.stderr)
     for r in results:
         sys.stdout.write(r.replace("\r", " ").replace("\n", " ") + "\n")
     sys.stdout.flush()

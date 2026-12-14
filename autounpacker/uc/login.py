@@ -77,8 +77,13 @@ def _wrap(body):
 # （api.open.uc.cn/cas/custom/login）内，主文档 runJavaScript 拿不到；QWebEngine
 # 也没法在指定子框架里执行脚本。而同一条 URL 单独打开时，`#login_name` /
 # `#sms_code` / `#send_sms_code` / `#submit_btn` 全部在主文档、可直接驱动
-# （已用真实 Edge 验证）。所以登录助手改成：**先把整页导航到这个 URL**，
-# 登录完再回到分享页——cookie 落在 .uc.cn 域，分享页随之变成已登录态。
+# （已用真实 Edge 验证）。所以登录助手改成：**先把整页导航到这个 URL**。
+#
+# 但注意（2026-12-09 抓包修正）：CAS 登录成功后并不是靠 Cookie 自动登录分享页，
+# 而是把 service ticket 通过 `window.parent.postMessage(ticket, origin)` 交给
+# 父页面（fast.uc.cn），由父页面 `POST https://fast.uc.cn/api/info {"st":ticket}`
+# 换取网页端会话。顶层打开时 parent 就是自己，ticket 会丢；ui/uc_window.py 的
+# `_hook_login_ticket` / `_complete_login` 负责截获 ticket 并补上这一步。
 LOGIN_URL = ("https://api.open.uc.cn/cas/custom/login"
              "?custom_login_type=mobile&client_id=519&display=pc")
 
@@ -359,11 +364,15 @@ def js_share_code_state():
     return _wrap(r"""
       var inp = q('input[placeholder*="密码"]') || q('input.text-input');
       var body = ((document.body && document.body.innerText) || '').replace(/\s+/g,'');
+      var navLogin = exact('div,span,button,a', '登录UC网盘') ||
+                     exact('div,span,button,a', '登录/注册') ||
+                     exact('div,span,button,a', '立即登录');
       return JSON.stringify({
         ok: true,
         need_code: !!inp,
         error: body.indexOf('文件密码有误') >= 0 ? '文件密码有误' : '',
         has_files: !!q('.ant-btn.task-footer-down'),
+        nav_login: !!navLogin,
         url: location.href
       });
     """)

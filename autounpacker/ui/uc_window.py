@@ -23,15 +23,16 @@ import json
 import time
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
+from PyQt5.QtCore import QStandardPaths, Qt, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt5.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,  # noqa: E402
                              QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
-from ..uc import detect, login
+from ..uc import detect, download_api, login
 
 _WEB_IMPORT_ERROR = None
 try:  # 软依赖：没装 PyQtWebEngine 时这里失败，但不影响模块可导入
-    from PyQt5.QtWebEngineWidgets import (QWebEnginePage, QWebEngineProfile,
+    from PyQt5.QtWebEngineWidgets import (QWebEngineDownloadItem,
+                                          QWebEnginePage, QWebEngineProfile,
                                           QWebEngineView)
 
     WEB_OK = True
@@ -44,6 +45,13 @@ except Exception as _exc:  # pragma: no cover - 只在缺组件时走
 
 CHROME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+# 网页端登录交换接口（fast.uc.cn 自己的登录回调）：把 CAS 登录成功后的
+# service ticket 换成 fast.uc.cn 的会话 Cookie。真机抓包见 2026-12-09 17:25:56：
+#   POST https://fast.uc.cn/api/info?fr=pc&pr=UCBrowser  {"st":"sta..."}
+UC_INFO_URL = "https://fast.uc.cn/api/info?fr=pc&pr=UCBrowser"
+# 换会话成功后回到这里的兜底地址（没有分享页时）
+UC_HOME_URL = "https://fast.uc.cn/"
 
 # 登录方式（后三个是占位符，见用户要求：先只打通手机号）
 _LOGIN_METHODS = (
@@ -87,12 +95,16 @@ if WEB_OK:
         def __init__(self, parent=None, phone=""):
             super().__init__(parent)
             self.setWindowTitle("UC 网盘（实验性）")
-            self.setMinimumSize(1000, 760)
+            # 站点登录侧边栏较宽：最小尺寸别卡到 1024x768 屏幕（任务栏会吃掉高度），
+            # 主窗口打开时会直接最大化。
+            self.setMinimumSize(860, 600)
+            self.resize(1280, 860)
             self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
 
             self._logged_in = False
             self._last_code = ""
             self._pending_downloads = 0
+            self._download_dir = ""
             self._share_url = ""
             self._code_asked = ""
 
@@ -149,46 +161,20 @@ if WEB_OK:
             root.setContentsMargins(10, 10, 10, 10)
             root.setSpacing(8)
 
-            # 第一行：登录方式 + 手机号 + 验证码
-            row1 = QHBoxLayout()
-            row1.addWidget(QLabel("登录方式"))
-            self.method_box = QComboBox()
-            model = self.method_box.model()
-            for i, (_key, label, enabled) in enumerate(_LOGIN_METHODS):
-                self.method_box.addItem(label)
-                if not enabled:
-                    item = model.item(i)
-                    if item is not None:
-                        item.setEnabled(False)
-            self.method_box.setMinimumWidth(190)
-            row1.addWidget(self.method_box)
+            # 旧版登录助手（手机号/验证码/登录）已移除：它只能驱动顶层 CAS 登录页，
+            # 而那个页面在我们这种顶层打开方式下过不去（ticket 交给父页面）。
+            # 现在统一走分享页自己的登录侧边栏（站点内 iframe，手动完成）。
+            hint = QLabel("登录：点「① 打开登录面板」，在页面右侧弹出的站点登录栏里"
+                          "手动完成（不再跳转旧版登录页）。")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color:#7f8a93;")
+            root.addWidget(hint)
 
-            self.phone_edit = QLineEdit(str(phone or ""))
-            self.phone_edit.setPlaceholderText("手机号")
-            self.phone_edit.setMaximumWidth(160)
-            self.phone_edit.setMaxLength(11)
-            row1.addWidget(self.phone_edit)
-
-            self.btn_send = QPushButton("填入并获取验证码")
-            self.btn_send.clicked.connect(self.do_send_code)
-            row1.addWidget(self.btn_send)
-
-            self.code_edit = QLineEdit()
-            self.code_edit.setPlaceholderText("短信验证码")
-            self.code_edit.setMaximumWidth(100)
-            self.code_edit.setMaxLength(8)
-            row1.addWidget(self.code_edit)
-
-            self.btn_login = QPushButton("登录")
-            self.btn_login.clicked.connect(self.do_login)
-            row1.addWidget(self.btn_login)
-            row1.addStretch(1)
-            root.addLayout(row1)
-
-            # 第二行：页面操作
+            # 页面操作
             row2 = QHBoxLayout()
-            self.btn_open_login = QPushButton("① 打开登录面板")
-            self.btn_open_login.clicked.connect(self.do_open_login)
+            self.btn_open_login = QPushButton("① 打开登录面板（站点内）")
+            self.btn_open_login.setToolTip("打开 fast.uc.cn 自己的登录侧边栏（手机登录）")
+            self.btn_open_login.clicked.connect(self.do_open_site_login)
             row2.addWidget(self.btn_open_login)
 
             self.btn_download = QPushButton("② 全部下载")
@@ -200,11 +186,6 @@ if WEB_OK:
             self.btn_reload.clicked.connect(self.reload)
             row2.addWidget(self.btn_reload)
 
-            self.btn_manual = QPushButton("我来手动操作")
-            self.btn_manual.setToolTip("隐藏/展开上方登录助手，直接用页面里的表单登录")
-            self.btn_manual.clicked.connect(self._toggle_helper)
-            row2.addWidget(self.btn_manual)
-
             self.btn_snap = QPushButton("诊断快照")
             self.btn_snap.setToolTip("把当前页面截图 + HTML + 元素状态存到日志目录，排查用")
             self.btn_snap.clicked.connect(lambda: self.snapshot("手动"))
@@ -213,11 +194,8 @@ if WEB_OK:
             row2.addStretch(1)
             root.addLayout(row2)
 
-            self._helper_row = row1
-            self._helper_widgets = [
-                self.method_box, self.phone_edit, self.btn_send,
-                self.code_edit, self.btn_login,
-            ]
+            self._helper_row = None
+            self._helper_widgets = []
 
             root.addWidget(self.view, 1)
 
@@ -260,8 +238,18 @@ if WEB_OK:
             if not getattr(self, "_profile_logged", False):
                 self._profile_logged = True
                 self._log_profile_state()
+            # 登录成功后为了换会话会跳到 fast.uc.cn：此时不要走分享页状态轮询。
+            if getattr(self, "_login_stage", "") == "exchange":
+                if ok:
+                    QTimer.singleShot(200, self._exchange_ticket)
+                else:
+                    self._login_stage = ""
+                    self._set_status("打开 UC 网页端失败，登录会话未完成")
+                return
             if ok and self._on_login_page():
-                # 进登录页就把「已阅读并同意」勾上（不勾的话点登录只弹红字）
+                # 进登录页就把「已阅读并同意」勾上（不勾的话点登录只弹红字）；
+                # 同时截获登录成功后的 service ticket（见 _hook_login_ticket）。
+                self._hook_login_ticket()
                 QTimer.singleShot(600, self._ensure_agreement)
             QTimer.singleShot(1500, self.refresh_state)
 
@@ -391,39 +379,147 @@ if WEB_OK:
                     then()
             self._run(login.js_ensure_agreement(), got)
 
+        def set_download_dir(self, path):
+            """站点/接口下载的保存目录（空 = 系统「下载」目录）。"""
+            self._download_dir = str(path or "").strip()
+
         def _on_download_requested(self, item):
-            """拦截浏览器下载：拿到直链后取消，交给外部下载器。"""
+            """站点/接口触发的下载：用 QWebEngine 自己的会话下载到本地（带进度）。
+
+            不能用外部浏览器：UC 的直链绑定当前登录会话，外部浏览器没有 Cookie，
+            会返回 `RequestDeniedByCallback / require login [auth miss]`。
+            """
             try:
                 url = item.url().toString()
                 name = item.suggestedFileName() or ""
             except Exception:
                 url, name = "", ""
-            try:
-                item.cancel()
-            except Exception:
-                pass
-            if url:
-                self._pending_downloads += 1
-                self._set_status("已捕获下载直链（%d 个），正在交接…" % self._pending_downloads)
+            if not getattr(self, "_logged_in", False):
+                # 未登录时站点也会给出下载直链，但 CDN 会返回
+                # RequestDeniedByCallback / require login；直接取消并引导登录。
                 try:
-                    self.download_ready.emit(url, name)
+                    item.cancel()
+                except Exception:
+                    pass
+                self._set_status("下载需要登录：请先在站点侧边栏完成登录")
+                if not getattr(self, "_headless_mode", False):
+                    self.do_open_site_login()
+                return
+            target = self._download_dir
+            if not target:
+                try:
+                    target = QStandardPaths.writableLocation(
+                        QStandardPaths.DownloadLocation)
+                except Exception:
+                    target = ""
+            if target:
+                try:
+                    Path(target).mkdir(parents=True, exist_ok=True)
+                    item.setDownloadDirectory(target)
+                except Exception as e:
+                    self._dbg("设置下载目录失败：%s" % e)
+            if name:
+                try:
+                    item.setDownloadFileName(name)
+                except Exception:
+                    pass
+            label = name or (url.rsplit("/", 1)[-1][:60] if url else "文件")
+            self._dl_last_report = 0
+
+            def on_progress(received, total):
+                # downloadProgress 是 (已收字节, 总字节)，不是百分比；
+                # 进度只改状态栏文字，不 emit（否则主窗口日志会被 1% 一行刷屏）
+                try:
+                    pct = int(received * 100 / total) if total else 0
+                    self.status_label.setText(
+                        "下载中 %s：%d%%" % (label[:40], pct))
+                    # 窗口被关掉/隐藏时，仍每 10% 往主窗口日志报一次进度
+                    if not self.isVisible():
+                        last = int(getattr(self, "_dl_last_report", -10))
+                        if pct - last >= 10 or pct >= 100:
+                            self._dl_last_report = pct
+                            self.status.emit(
+                                "下载中 %s：%d%%" % (label[:40], pct))
                 except Exception:
                     pass
 
+            def on_state(state):
+                try:
+                    self._pending_downloads = max(
+                        0, int(getattr(self, "_pending_downloads", 0)) - 1)
+                    if state == QWebEngineDownloadItem.DownloadCompleted:
+                        path = ""
+                        try:
+                            path = item.path()
+                        except Exception:
+                            path = ""
+                        self._set_status("下载完成：%s%s" % (
+                            label[:40], (" -> " + path) if path else ""))
+                    elif state == QWebEngineDownloadItem.DownloadInterrupted:
+                        reason = ""
+                        try:
+                            reason = item.interruptReasonString()
+                        except Exception:
+                            reason = ""
+                        self._set_status("下载失败：%s%s" % (
+                            label[:40], ("（%s）" % reason) if reason else ""))
+                except Exception:
+                    pass
+
+            try:
+                item.downloadProgress.connect(on_progress)
+                item.stateChanged.connect(on_state)
+            except Exception:
+                pass
+            try:
+                item.accept()
+                self._pending_downloads += 1
+                self._set_status("开始下载：%s（保存到 %s）"
+                                 % (label[:40], target or "默认目录"))
+            except Exception as e:
+                self._set_status("启动下载失败：%s" % e)
+            if url:
+                self._dbg("in-app download: %s" % url[:160])
+
         def refresh_state(self):
+            # 换会话阶段：页面是 fast.uc.cn，别让常规状态轮询覆盖进度提示
+            if getattr(self, "_login_stage", "") == "exchange":
+                return
             # 登录页上没有「全部下载」，别让 2 秒轮询去读分享页状态
             if self._on_login_page():
+                self.btn_download.setEnabled(False)
                 self._set_status("登录页：填手机号 → 获取验证码（拖滑块）→ 登录")
+                # 登录成功后页面会 postMessage service ticket；顶层打开时父页面
+                # 就是自己，ticket 会丢——这里主动取走并去换网页端会话。
+                self._check_login_ticket()
+                return
+            # 有下载在跑：状态栏交给 downloadProgress，别被 2 秒轮询覆盖
+            if getattr(self, "_pending_downloads", 0) > 0:
                 return
 
             def cb_code(res):
                 st = self._parse(res)
+                pwd_id, passcode = self._share_ids()
+                nav_login = bool(st.get("nav_login"))
                 if st.get("need_code"):
-                    self.btn_download.setEnabled(False)
-                    self._set_status("该分享需要提取码（在上方小窗输入）")
+                    # 提取码页是否登录都能填：这一步只是把分享密码交给页面，
+                    # 不需要 UC 登录（登录只影响后续下载）。所以自动填码/弹小窗
+                    # 不能因为 nav_login 而被跳过。
+                    self._logged_in = not nav_login
+                    self.btn_download.setEnabled(bool(pwd_id))
+                    if passcode:
+                        self._set_status("该分享需要提取码：已记住提取码，"
+                                         "可点「② 全部下载」走接口")
+                    elif nav_login:
+                        self._set_status("该分享需要提取码（填码即可进入文件页，"
+                                         "不需要登录）")
+                    else:
+                        self._set_status("该分享需要提取码（在上方小窗输入）")
                     url = self.current_share_url()
                     if url and getattr(self, "_code_asked", "") != url:
                         self._code_asked = url
+                        self._dbg("提取码页：need_code=true, nav_login=%s, url=%s"
+                                  % (nav_login, url))
                         self.code_required.emit()
                     return
                 self._run(login.js_state(), cb)
@@ -433,13 +529,20 @@ if WEB_OK:
                 if not st.get("ok"):
                     self._set_status(st.get("msg") or "无法读取页面状态")
                     return
-                self._logged_in = bool(
-                    st.get("download_btn") and not st.get("nav_login"))
-                self.btn_download.setEnabled(bool(st.get("download_btn")))
+                nav_login = bool(st.get("nav_login"))
+                pwd_id, _pass = self._share_ids()
+                self._logged_in = not nav_login
+                # 接口下载不依赖页面上的「全部下载」按钮是否存在（分享需要提取码
+                # 时页面只有密码框，按钮不会出现）；只要当前是分享页就允许点，
+                # 未登录会在点击时明确提示并拉起站点登录面板。
+                self.btn_download.setEnabled(bool(pwd_id))
                 if st.get("download_btn"):
                     self._set_status("已就绪：可以点「② 全部下载」")
-                elif st.get("nav_login"):
+                elif nav_login:
                     self._set_status("未登录：点「① 打开登录面板」，或用上方助手登录")
+                elif pwd_id:
+                    self._set_status("已登录：可点「② 全部下载」走接口下载"
+                                     "（需要提取码时会弹窗）")
                 else:
                     self._set_status("页面还在加载…")
             self._run(login.js_share_code_state(), cb_code)
@@ -453,13 +556,17 @@ if WEB_OK:
             这里统一改写成 canonical（fast 域），任何来源的链接都不会漏。
             """
             target = str(url or "").strip()
+            self._share_passcode = ""
             try:
                 rec = detect.parse_uc_share_url(target)
                 if rec and rec.get("canonical"):
+                    self._share_passcode = str(rec.get("pwd") or "").strip()
                     target = rec["canonical"]
             except Exception:
                 pass
             self._share_url = target
+            self._dl_active = False
+            self._dl_waiting_code = False
             self.view.load(QUrl(target))
             self._timer.start()
 
@@ -477,10 +584,6 @@ if WEB_OK:
             except Exception:
                 return False
 
-        def _goto_login_page(self):
-            self.view.load(QUrl(login.LOGIN_URL))
-            self._set_status("已进入 UC 登录页，请在上面完成手机号登录")
-
         def _back_to_share(self):
             url = getattr(self, "_share_url", "") or ""
             if url:
@@ -488,93 +591,59 @@ if WEB_OK:
                 self._set_status("已返回分享页")
                 self._timer.start()
 
+        def do_open_site_login(self):
+            """打开分享页自己的登录侧边栏（站点内 iframe），不再跳旧版登录页。"""
+            self._phone_tab_retried = False
+            if self._on_login_page() or not self._on_share_page():
+                self._back_to_share()
+                QTimer.singleShot(2500, self.do_open_site_login)
+                return
+
+            def opened(res):
+                st = self._parse(res)
+                self._dbg("open site login: %s"
+                          % (res[:200] if isinstance(res, str) else res))
+                if not st.get("ok"):
+                    self._set_status("打开站点登录面板失败：%s"
+                                     % (st.get("msg") or "未知原因"))
+                    return
+                self._set_status("已打开站点登录侧边栏："
+                                 "请在弹层里手动完成手机号登录")
+                # 侧边栏是异步渲染的：太快找「手机登录」标签会找不到（真机约 1.5~2s）
+                QTimer.singleShot(2000, self._pick_phone_tab)
+
+            self._run(login.js_open_login(), opened)
+
+        def _pick_phone_tab(self):
+            def got(res):
+                st = self._parse(res)
+                self._dbg("pick phone tab: %s"
+                          % (res[:200] if isinstance(res, str) else res))
+                if st.get("ok"):
+                    self._set_status("已切到「手机登录」："
+                                     "请在页面侧边栏里填写手机号/验证码")
+                    return
+                # 面板还没渲染完：再等一次（只重试一次，避免死循环）
+                if not getattr(self, "_phone_tab_retried", False):
+                    self._phone_tab_retried = True
+                    QTimer.singleShot(1200, self._pick_phone_tab)
+                    return
+                self._phone_tab_retried = False
+                self._set_status("请手动点登录弹层里的「手机登录」标签")
+            self._run(login.js_pick_phone_tab(), got)
+
         def do_open_login(self):
-            self._goto_login_page()
+            # 兼容旧调用点：一律走站点内登录侧边栏
+            self.do_open_site_login()
 
         def do_send_code(self):
-            phone = self.phone_edit.text().strip()
-            if not phone:
-                self._set_status("请先填手机号")
-                return
-            try:
-                self.phone_changed.emit(phone)
-            except Exception:
-                pass
-            # 不在登录页就先跳过去，加载完再自动接着填（最多跳 2 次，防死循环）
-            if not self._on_login_page():
-                tries = getattr(self, "_login_nav_tries", 0)
-                if tries >= 2:
-                    self._login_nav_tries = 0
-                    self._set_status("登录页加载失败，请检查网络后重试")
-                    return
-                self._login_nav_tries = tries + 1
-                self._goto_login_page()
-                QTimer.singleShot(2500, self.do_send_code)
-                return
-            self._login_nav_tries = 0
-
-            def step_sms(res):
-                st = self._parse(res)
-                if not st.get("ok"):
-                    self._set_status("点获取验证码失败：%s" % st.get("msg"))
-                    return
-                self._set_status("已请求验证码：请把滑块拖到底"
-                                 "（没收到短信就再点一次）")
-
-            def step_fill(res):
-                st = self._parse(res)
-                if not st.get("ok"):
-                    self._set_status("填手机号失败：%s" % st.get("msg"))
-                    return
-                # 先把协议勾上再请求验证码（红字状态下手动点登录也会被拒）
-                self._ensure_agreement(
-                    then=lambda: self._run(login.js_send_sms(), step_sms))
-
-            self._run(login.js_fill_phone(phone), step_fill)
+            # 旧版顶层登录助手已废弃：站点登录表单在跨域 iframe 里，主文档填不进去。
+            self.do_open_site_login()
+            self._set_status("请在站点登录侧边栏里手动填手机号并获取验证码")
 
         def do_login(self):
-            code = self.code_edit.text().strip()
-            if not code:
-                self._set_status("请先填短信验证码")
-                return
-            # 防重复提交：真机验证过——同一验证码提交第二次，服务端会直接判
-            # 「短信验证码无效或过期」（第一次其实已经消费掉了）。5 秒内再点只
-            # 提示、不重复发请求。
-            if time.time() - getattr(self, "_last_submit_at", 0.0) < 5.0:
-                self._set_status("已提交过，请等结果（重复提交会让验证码作废）")
-                return
-            if not self._on_login_page():
-                self._goto_login_page()
-                self._set_status("请先在登录页获取验证码，再点「登录」")
-                return
-
-            def after_submit(res):
-                st = self._parse(res)
-                self._dbg("submit 返回: %s" % (res if isinstance(res, str) else ""))
-                if not st.get("ok"):
-                    self._set_status("点登录失败：%s" % st.get("msg"))
-                    return
-                self._last_submit_at = time.time()
-                self._set_status("已提交登录，等待结果…")
-                QTimer.singleShot(900, lambda: self._check_submit_called(code))
-
-            def step_fill(res):
-                st = self._parse(res)
-                self._dbg("fill_code 返回: %s | code=%s" % (res, code))
-                if not st.get("ok"):
-                    self._set_status("填验证码失败：%s" % st.get("msg"))
-                    return
-
-                def pre(res2):
-                    self._dbg("precheck | %s" % res2)
-                    self._run(login.js_submit(), after_submit)
-                self._run(login.js_precheck(), pre)
-
-            self._dump("提交前",
-                       lambda _r: self._run(
-                           login.js_instrument_submit(),
-                           lambda _r2: self._run(
-                               login.js_fill_code(code), step_fill)))
+            self.do_open_site_login()
+            self._set_status("请在站点登录侧边栏里手动完成登录")
 
         def _check_submit_called(self, code):
             """点击后看 submitForm 有没有真的被调到（QtWebEngine 里踩到过没进处理器）。"""
@@ -625,6 +694,8 @@ if WEB_OK:
             - 出现安全验证滑块（连点太多次会被风控）→ 提示用户手动拖，继续等；
             - 验证码**还留在输入框里**且没有滑块 → 说明提交没触发，用 Enter 再试一次。
             """
+            if getattr(self, "_login_stage", ""):
+                return
             if not self._on_login_page():
                 self._back_to_share()
                 return
@@ -632,6 +703,16 @@ if WEB_OK:
             def got(res):
                 self._dbg("poll(%d) | %s" % (left, res))
                 st = self._parse(res)
+                # 先看有没有 service ticket：页面 commit 成功后会把 ticket
+                # postMessage 给「父页面」，顶层打开时父页面是自己（见
+                # _hook_login_ticket）。有 ticket 就说明服务端已经登录成功，
+                # 绝不能再走下面的「验证码还在框里 → Enter 重试」——那会拿已经
+                # 被消费的短信码再提交一次，服务端返回「短信验证码无效或过期」，
+                # 把真正的成功覆盖成报错。
+                ticket = str(st.get("ticket") or "").strip()
+                if ticket:
+                    self._complete_login(ticket)
+                    return
                 if st.get("captcha"):
                     self._set_status("检测到安全验证：请把滑块拖到最右边（拖完会自动继续）")
                     if captcha_wait < 30:
@@ -664,11 +745,161 @@ if WEB_OK:
                     return
                 QTimer.singleShot(1200, lambda: self._poll_login_result(left - 1, code))
 
-            self._run(login.js_login_error(), got)
+            # 把 ticket 与错误状态放在同一次读取里，避免两个异步回调竞态：
+            # 先判断 ticket，再判断错误/滑块/验证码是否还在。
+            js = ("(function(){var t='';try{t=window.__ucTicket||''}catch(e){};"
+                  "var r=%s;try{var o=JSON.parse(r);o.ticket=t;return JSON.stringify(o)}"
+                  "catch(e){return JSON.stringify({ok:false,ticket:t,msg:String(e)})}})()"
+                  % login.js_login_error())
+            self._run(js, got)
+
+        # ---------------- 登录 ticket → fast.uc.cn 会话 ----------------
+        # 背景（2026-12-09 真机抓包，Charles + CDP 双份）：
+        #   CAS 登录页 commit 成功后返回 {"status":20000,...,"data":"sta<...>"}，
+        #   页面执行 window.parent.postMessage(ticket, origin)。站点正常用法是把它
+        #   嵌在 fast.uc.cn 的 iframe 里，由父页面 POST /api/info {"st":ticket}
+        #   换取 fast.uc.cn 的登录 Cookie。我们顶层打开登录页时 window.parent
+        #   就是自己，ticket 直接丢失 → 看起来「第一次点登录没反应」，第二次再点
+        #   同一个短信码已被消费 → 「短信验证码无效或过期」。
+        # 这里在登录页加载完成后覆盖 window.postMessage 截获 ticket，再自己完成
+        # /api/info 交换，保留现有顶层登录面板的便利（手机号/验证码助手照旧）。
+        def _hook_login_ticket(self):
+            """在登录页里接管 window.postMessage，把 service ticket 存进 window。"""
+            js = r"""
+            (function(){
+              if (window.__ucTicketHooked) return "already";
+              window.__ucTicketHooked = true;
+              var orig = window.postMessage;
+              window.postMessage = function(data, target){
+                  try {
+                      var t = (typeof data === "string") ? data
+                              : (data && data.ticket) || "";
+                      if (t) window.__ucTicket = String(t);
+                  } catch (e) {}
+                  try { return orig.apply(window, arguments); } catch (e) {}
+              };
+              return "hooked";
+            })()
+            """
+            self._run(js, lambda r: self._dbg("ticket hook: %s" % r))
+
+        def _check_login_ticket(self):
+            """读一次 window.__ucTicket；有就进入换会话流程。绝不抛异常。"""
+            if getattr(self, "_login_stage", ""):
+                return True
+
+            def got(res):
+                ticket = str(res or "").strip()
+                if not ticket:
+                    return
+                self._dbg("截获 service ticket: %s…" % ticket[:20])
+                self._complete_login(ticket)
+
+            self._run("window.__ucTicket || ''", got)
+            return False
+
+        def _complete_login(self, ticket):
+            """拿到 ticket 后：先打开 fast.uc.cn，再在它的源里调 /api/info 换会话。"""
+            t = str(ticket or "").strip()
+            if not t or getattr(self, "_login_stage", ""):
+                return
+            self._ticket = t
+            self._login_stage = "exchange"
+            self._set_status("登录成功，正在换取网页端会话…")
+            try:
+                self.view.load(QUrl(UC_HOME_URL))
+            except Exception as e:
+                self._login_stage = ""
+                self._set_status("打开 UC 网页端失败：%s" % e)
+
+        def _exchange_ticket(self):
+            """在 fast.uc.cn 页面里用 fetch 完成 ticket → 会话 Cookie 的交换。"""
+            ticket = str(getattr(self, "_ticket", "") or "")
+            if not ticket or getattr(self, "_login_stage", "") != "exchange":
+                return
+            js = """
+            (function(){
+              if (window.__ucExchangeStarted) return "already";
+              window.__ucExchangeStarted = true;
+              window.__ucExchangeResult = null;
+              fetch(%s, {
+                method: "POST",
+                credentials: "include",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({st: %s})
+              }).then(function(r){ return r.json(); })
+                .then(function(j){ window.__ucExchangeResult = j; })
+                .catch(function(e){ window.__ucExchangeResult = {error: String(e)}; });
+              return "started";
+            })()
+            """ % (json.dumps(UC_INFO_URL), json.dumps(ticket))
+            self._run(js, lambda r: self._dbg("exchange start: %s" % r))
+            QTimer.singleShot(700, lambda: self._poll_exchange(12))
+
+        def _poll_exchange(self, left):
+            """轮询 /api/info 的结果；成功则回分享页。"""
+            if getattr(self, "_login_stage", "") != "exchange":
+                return
+
+            def got(res):
+                st = self._parse(res) if isinstance(res, str) else {}
+                if not st:
+                    if left <= 0:
+                        self._login_stage = ""
+                        self._set_status("换取网页端会话超时，请重新登录再试")
+                        self.snapshot("换会话超时")
+                        return
+                    QTimer.singleShot(700, lambda: self._poll_exchange(left - 1))
+                    return
+                status = st.get("status")
+                err = st.get("error")
+                success = (st.get("success") is True) or (status in (20000, 200))
+                if err or not success:
+                    self._login_stage = ""
+                    msg = (err or st.get("message") or st.get("msg")
+                           or st.get("code") or ("status=%s" % status))
+                    self._set_status("换取网页端会话失败：%s（可重新登录再试）" % msg)
+                    self._dbg("exchange 结果: %s" % (res[:400] if isinstance(res, str) else res))
+                    self.snapshot("换会话失败")
+                    QTimer.singleShot(1200, self.refresh_state)
+                    return
+                self._dbg("换会话成功: %s" % (res[:300] if isinstance(res, str) else res))
+                self._login_stage = ""
+                self._logged_in = True
+                self._set_status("登录成功，正在返回分享页…")
+                url = str(getattr(self, "_share_url", "") or "") or UC_HOME_URL
+                try:
+                    self.view.load(QUrl(url))
+                except Exception as e:
+                    self._set_status("返回分享页失败：%s" % e)
+
+            self._run(
+                "window.__ucExchangeResult ? JSON.stringify(window.__ucExchangeResult) : ''",
+                got)
 
         # ---------------- 提取码（小窗映射） ----------------
         def current_share_url(self):
             return getattr(self, "_share_url", "") or ""
+
+        def _share_ids(self):
+            """返回 (pwd_id, passcode)：接口下载用。取不到 pwd_id 时返回空串。"""
+            url = str(getattr(self, "_share_url", "") or "").strip()
+            if not url:
+                return "", ""
+            try:
+                rec = detect.parse_uc_share_url(url)
+            except Exception:
+                rec = None
+            if not rec:
+                return "", ""
+            return (str(rec.get("share_id") or ""),
+                    str(getattr(self, "_share_passcode", "") or "").strip())
+
+        def _after_code_ok(self):
+            """提取码校验通过后：如果是「点全部下载才弹码」的流程，自动续跑接口下载。"""
+            if getattr(self, "_dl_waiting_code", False):
+                self._dl_waiting_code = False
+                QTimer.singleShot(1500, self.do_download_all)
 
         def apply_code(self, code, _retry=True):
             """把提取码填进分享页。
@@ -680,6 +911,8 @@ if WEB_OK:
             if not code:
                 self.code_result.emit(False, "提取码为空")
                 return
+            # 接口下载也要用这个提取码（不再依赖页面是否已接受）
+            self._share_passcode = code
             if self._on_login_page() or not self._on_share_page():
                 if _retry:
                     self._back_to_share()
@@ -714,6 +947,7 @@ if WEB_OK:
                     if not st.get("need_code"):
                         self._set_status("已进入文件页")
                         self.code_result.emit(True, "已进入文件页")
+                        self._after_code_ok()
                         self.refresh_state()
                         return
                     # 还在提取码页且没报错：兜底点一次「查看文件」再判
@@ -740,12 +974,115 @@ if WEB_OK:
             return bool(u) and not login.is_login_url(u)
 
         def do_download_all(self):
+            """「全部下载」：优先走 pc-api 接口，不模拟页面点击。
+
+            站点自己的按钮最终也是 POST /1/clouddrive/transfer/download，
+            拿到 download_urls 后逐条交给下载器；这里直接调接口，Cookie 由当前
+            fast.uc.cn 页面自动带上。接口失败不自动回退点击（避免重复建任务）。
+            """
+            if self._on_login_page():
+                self._set_status("请先完成 UC 登录，再点「全部下载」")
+                return
+            pwd_id, passcode = self._share_ids()
+            if not pwd_id:
+                self._set_status("当前不是 UC 分享页，无法通过接口下载")
+                return
+            if not getattr(self, "_logged_in", False):
+                if getattr(self, "_headless_mode", False):
+                    self._set_status("无头模式未登录：请先关闭无头，有头登录一次")
+                    return
+                self._set_status("请先登录：点「① 打开登录面板（站点内）」")
+                self.do_open_site_login()
+                return
+            if getattr(self, "_dl_active", False):
+                self._set_status("接口下载任务进行中，请稍候…")
+                return
+            self._dl_active = True
+            self._dl_waiting_code = False
+            self._dl_pid = pwd_id
+            self._dl_pass = passcode
+            self._dl_poll_times = 1
             self._pending_downloads = 0
-            self._run(login.js_download_all(), lambda r: self._after(self._parse(r)))
-            # 「点了没反应」最常见的两种原因：① 登录已过期（页面弹回登录框）；
-            # ② 按钮被禁用/页面没加载完。这里 6 秒内没捕获到下载就明确提示，
-            # 免得用户以为是程序坏了。
-            QTimer.singleShot(6000, self._warn_if_no_download)
+            self._set_status("正在通过接口创建下载任务…")
+            self._download_api_request()
+            QTimer.singleShot(700, lambda: self._poll_download_api(40))
+
+        def _download_api_request(self):
+            """在分享页里发起（或继续轮询）下载任务。"""
+            try:
+                js = download_api.build_js(self._dl_pid, self._dl_pass,
+                                           self._dl_poll_times)
+            except Exception as e:
+                self._dl_active = False
+                self._set_status("接口下载参数错误：%s" % e)
+                return
+            self._run(js, lambda r: self._dbg(
+                "download api #%d: %s" % (self._dl_poll_times, r)))
+
+        def _poll_download_api(self, left):
+            if not getattr(self, "_dl_active", False):
+                return
+
+            def got(res):
+                payload = self._parse(res) if isinstance(res, str) else {}
+                if not payload:
+                    if left <= 0:
+                        self._dl_active = False
+                        self._set_status("接口下载超时：没有拿到结果")
+                        self.snapshot("接口下载超时")
+                        return
+                    QTimer.singleShot(
+                        500, lambda: self._poll_download_api(left - 1))
+                    return
+                r = download_api.parse_result(payload)
+                if r.get("need_login"):
+                    self._dl_active = False
+                    self._set_status("登录已过期或未登录，请重新登录后再试")
+                    self.refresh_state()
+                    return
+                if r.get("need_code"):
+                    self._dl_active = False
+                    self._dl_waiting_code = True
+                    self._set_status("该分享需要提取码，正在弹出输入框…")
+                    try:
+                        self.code_required.emit()
+                    except Exception:
+                        pass
+                    return
+                if r.get("pending"):
+                    if left <= 0:
+                        self._dl_active = False
+                        self._set_status("接口下载任务超时：服务器一直未给出直链")
+                        self.snapshot("接口下载任务超时")
+                        return
+                    self._dl_poll_times += 1
+                    gap = int(r.get("gap") or 1000)
+                    QTimer.singleShot(
+                        gap, lambda: self._download_api_next(left - 1))
+                    return
+                if r.get("error") or not r.get("urls"):
+                    self._dl_active = False
+                    self._set_status("接口下载失败：%s"
+                                     % (r.get("error") or "没有下载地址"))
+                    self.snapshot("接口下载失败")
+                    return
+                urls = r["urls"]
+                self._dl_active = False
+                self._set_status("接口已返回 %d 个下载直链，开始站内下载…"
+                                 % len(urls))
+                for u in urls:
+                    try:
+                        self.view.page().download(QUrl(str(u)))
+                    except Exception as e:
+                        self._set_status("启动下载失败：%s" % e)
+                QTimer.singleShot(1200, self.refresh_state)
+
+            self._run("window.__ucDl ? JSON.stringify(window.__ucDl) : ''", got)
+
+        def _download_api_next(self, left):
+            """按 tq_gap 等待后，用 poll_times+1 再查一次任务状态。"""
+            self._download_api_request()
+            QTimer.singleShot(700, lambda: self._poll_download_api(left))
 
         def _warn_if_no_download(self):
             if self._pending_downloads:
@@ -763,6 +1100,8 @@ if WEB_OK:
             self._run(login.js_state(), got)
 
         def _toggle_helper(self):
+            if not getattr(self, "_helper_widgets", None):
+                return
             visible = self.method_box.isVisible()
             for w in self._helper_widgets:
                 w.setVisible(not visible)

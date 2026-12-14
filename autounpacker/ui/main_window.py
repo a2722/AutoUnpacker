@@ -3330,7 +3330,14 @@ class MainWindow(QMainWindow):
 
         win = getattr(self, "_uc_window", None)
         try:
-            alive = win is not None and win.isVisible()
+            cfg = self.state.snapshot()
+        except Exception:
+            cfg = {}
+        headless = bool(cfg.get("uc_headless", False))
+        try:
+            alive = win is not None and (
+                win.isVisible() or bool(getattr(win, "_headless_mode", False))
+                or headless)
         except Exception:
             alive = False
         if not alive:
@@ -3351,9 +3358,23 @@ class MainWindow(QMainWindow):
                 pass
             self._uc_window = win
         try:
-            win.show()
-            win.raise_()
-            win.activateWindow()
+            win._headless_mode = headless
+        except Exception:
+            pass
+        try:
+            win.set_download_dir(
+                str(self.state.snapshot().get("uc_download_dir") or "").strip())
+        except Exception:
+            pass
+        try:
+            if headless:
+                win.hide()
+                self._append_log(
+                    "[UC] 无头模式：UC 窗口不显示（设置里可关闭无头）")
+            else:
+                win.showMaximized()
+                win.raise_()
+                win.activateWindow()
         except Exception:
             pass
         if url:
@@ -3362,8 +3383,28 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self._append_log("[UC] 加载分享页失败：%s" % e)
 
-    def _on_uc_code_required(self):
-        """分享页要求提取码 → 弹小窗（与浏览器窗口并存，调试期两个都开着）。"""
+    def _recent_uc_code_hint(self):
+        """「UC 提取码」默认值：剪贴板最近复制的 4 位字母/数字（120 秒内）。
+
+        用户口径（2026-12-14）：像百度链路一样，优先用刚复制过的提取码，
+        不再预填密码本第一条（密码本会变，且与当前分享无关）。
+        """
+        try:
+            from ..uc.codehint import pick_recent_code
+            return pick_recent_code(self.state.temp_password_entries())
+        except Exception:
+            return ""
+
+    def _show_uc_code_dialog(self, hint=""):
+        """打开/复用提取码小窗，并预填 hint。"""
+        try:
+            if bool(self.state.snapshot().get("uc_headless")):
+                self._append_log(
+                    "[UC] 无头模式：需要提取码但没有可自动填入的最近 4 位码；"
+                    "已跳过弹窗")
+                return
+        except Exception:
+            pass
         win = getattr(self, "_uc_window", None)
         if win is None:
             return
@@ -3373,12 +3414,6 @@ class MainWindow(QMainWindow):
             self._append_log("[UC] 提取码小窗不可用：%s" % e)
             return
         try:
-            hint = ""
-            try:
-                pws = self.state.all_passwords() or []
-                hint = str(pws[0]) if pws else ""
-            except Exception:
-                hint = ""
             dlg = getattr(self, "_uc_code_dialog", None)
             if dlg is None:
                 dlg = UcCodeDialog(self, win.current_share_url(), hint)
@@ -3393,6 +3428,26 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._append_log("[UC] 提取码小窗打开失败：%s" % e)
 
+    def _on_uc_code_required(self):
+        """分享页要求提取码：先用最近复制的 4 位码自动填，失败才弹小窗。"""
+        win = getattr(self, "_uc_window", None)
+        if win is None:
+            return
+        hint = self._recent_uc_code_hint()
+        if hint:
+            self._append_log("[UC] 使用最近复制的提取码自动填入：%s" % hint)
+            self._uc_code_auto = True
+            self._uc_code_auto_hint = hint
+            try:
+                win.apply_code(hint)
+            except Exception as e:
+                self._uc_code_auto = False
+                self._append_log("[UC] 自动填入失败：%s" % e)
+                self._show_uc_code_dialog(hint)
+            return
+        self._append_log("[UC] 最近没有复制过 4 位提取码，请手动输入")
+        self._show_uc_code_dialog("")
+
     def _on_uc_code_result(self, ok, msg):
         dlg = getattr(self, "_uc_code_dialog", None)
         if dlg is not None:
@@ -3401,6 +3456,12 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._append_log("[UC] 提取码%s：%s" % ("通过" if ok else "失败", msg))
+        if getattr(self, "_uc_code_auto", False):
+            self._uc_code_auto = False
+            if not ok:
+                self._append_log("[UC] 自动填入的提取码未通过，改为手动输入")
+                self._show_uc_code_dialog(
+                    getattr(self, "_uc_code_auto_hint", "") or "")
 
     def _on_uc_download(self, url, filename=""):
         """浏览器拦截到下载直链 → 按配置交给 IDM / 默认浏览器 / 剪贴板。"""

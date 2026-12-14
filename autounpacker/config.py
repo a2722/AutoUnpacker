@@ -176,6 +176,7 @@ DEFAULT_CONFIG = {
     # 与百度链路完全独立：百度走客户端协议，UC 走内嵌浏览器 + 登录态。
     # 依赖可选组件 PyQtWebEngine；未安装时该通路自动降级为「不可用」，其余功能不受影响。
     "uc_web_enabled": False,        # 实验性：启用 UC 网页端下载通路（默认关）
+    "uc_headless": False,           # 实验性：无头运行（不显示 UC 窗口，仅后台登录/接口/下载）
     "uc_phone": "",                 # 实验性：记住的 UC 登录手机号（仅本地明文，方便下次预填；可清空）
     "uc_downloader": "auto",        # 直链交接方式：auto=有 IDM 用 IDM 否则默认浏览器 / idm / browser / clipboard
     "uc_download_dir": "",          # IDM 保存目录（留空 = 用 IDM 默认目录）
@@ -524,6 +525,7 @@ def _sanitize_cfg(cfg):
         # 手机号只做「去空白 + 长度出息」，不校验格式（换号/国际号都能存）；
         # 交接方式与保存目录是自由字符串，非法值在 uc/handoff.py 里按 auto 处理。
         cfg["uc_web_enabled"] = bool(cfg.get("uc_web_enabled", False))
+        cfg["uc_headless"] = bool(cfg.get("uc_headless", False))
         _uph = cfg.get("uc_phone")
         cfg["uc_phone"] = (_uph if isinstance(_uph, str) else "").strip()[:32]
         _udl = cfg.get("uc_downloader")

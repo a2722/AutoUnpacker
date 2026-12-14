@@ -2837,6 +2837,27 @@ class SettingsPage(QWidget):
         uc_meta.widget = self.uc_web_cb
         self._rows.append(uc_meta)
 
+        # ---- 行1b：无头运行（只后台，不显示 UC 窗口）----
+        hh, hl = self._manual_row(g)
+        headless_meta = _SettingRow(
+            "UC 无头运行",
+            "勾选后不显示 UC 窗口，只在后台跑登录态/接口/下载（下次打开/触发时生效）。"
+            "登录本身仍需有头手动完成一次（登录态保存在 uc_profile）。",
+            "uc_headless", None, "lab", "UC 网页端链路",
+            syn=("UC", "无头", "headless", "后台", "不显示", "窗口"))
+        headless_meta.host = hh
+        headless_meta.note = _EXP_NOTE
+        hl.addWidget(self._make_name(hh, "无头运行（不显示 UC 窗口）", headless_meta))
+        hl.addWidget(self._exp_extra_badge(hh, hh), 0, Qt.AlignVCenter)
+        hl.addStretch(1)
+        self.uc_headless_cb = _Switch(hh)
+        self.uc_headless_cb.toggled.connect(
+            lambda checked: self._commit("uc_headless", bool(checked)))
+        self._reg("uc_headless", self.uc_headless_cb)
+        hl.addWidget(self.uc_headless_cb)
+        headless_meta.widget = self.uc_headless_cb
+        self._rows.append(headless_meta)
+
         # ---- 行2：记住的登录手机号（仅本地，可清空）----
         nh, nl = self._manual_row(g)
         phone_meta = _SettingRow(
@@ -2913,11 +2934,13 @@ class SettingsPage(QWidget):
         dir_meta.widget = self.uc_dir_edit
         self._rows.append(dir_meta)
 
-        cluster = (self.uc_web_cb, self.uc_open_btn, self.uc_phone_edit,
-                   self.uc_dl_combo, self.uc_dir_edit, self.uc_dir_btn)
-        for host in (uh, nh, dh, ph):
+        cluster = (self.uc_web_cb, self.uc_open_btn, self.uc_headless_cb,
+                   self.uc_phone_edit, self.uc_dl_combo,
+                   self.uc_dir_edit, self.uc_dir_btn)
+        for host in (uh, hh, nh, dh, ph):
             host.setProperty("off", False)
         self._exp_extra_gate.append((uh, (self.uc_web_cb, self.uc_open_btn)))
+        self._exp_extra_gate.append((hh, (self.uc_headless_cb,)))
         self._exp_extra_gate.append((nh, (self.uc_phone_edit,)))
         self._exp_extra_gate.append((dh, (self.uc_dl_combo,)))
         self._exp_extra_gate.append((ph, (self.uc_dir_edit, self.uc_dir_btn)))
@@ -3889,6 +3912,7 @@ class SettingsPage(QWidget):
             # UC 网盘网页端（与百度链路完全独立的实验性通路）
             if hasattr(self, "uc_web_cb"):
                 self.uc_web_cb.setChecked(b("uc_web_enabled", False))
+                self.uc_headless_cb.setChecked(b("uc_headless", False))
                 self.uc_phone_edit.setText(s("uc_phone"))
                 _ucdl = s("uc_downloader", "auto") or "auto"
                 _uci = self.uc_dl_combo.findData(_ucdl)

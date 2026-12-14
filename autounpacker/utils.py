@@ -50,7 +50,12 @@ def _boot_time():
     时间就可能超过上一开机早期保存的小 tick），而开机时间点在重启前后必然
     不同，可直接用来判断「是否同一次开机」。"""
     try:
-        ticks = ctypes.windll.kernel32.GetTickCount64()
+        k32 = ctypes.windll.kernel32
+        # 与 _boot_tick 同一个坑：ctypes 默认按 32 位有符号 int 返回，
+        # 开机超过 24.8 天后 tick 会被截断，算出的「开机时间点」每次调用
+        # 都可能差 49.7 天，导致临时密码被误判成「上次开机」全部丢弃。
+        k32.GetTickCount64.restype = ctypes.c_ulonglong
+        ticks = k32.GetTickCount64()
         return time.time() - ticks / 1000.0
     except Exception:
         return 0.0

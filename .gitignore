@@ -84,3 +84,11 @@ baidu_cookies.txt.tmp
 
 # 浏览器桥的独立 Edge profile（Cookie/缓存，绝不进仓库）
 edge-profile/
+
+# UC 调试器（uc_debug）：抓包产物含 Cookie/短信验证码，缓存不进仓库
+uc_debug/captures/
+uc_debug/__pycache__/
+uc_debug/*.log
+
+# 数据库取证备份（还原点，不进仓库）
+toolbox.db.bak*

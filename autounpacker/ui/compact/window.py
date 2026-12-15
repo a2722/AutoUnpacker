@@ -929,6 +929,11 @@ class CompactWindow(QWidget):
         # 实测顶/底 0 余量；单行/多行同一字体级规则，show 后立即抬好。
         fit_text_heights(self)
         self.refresh_tasks()
+        # 精简小窗也有自己的任务栏按钮：解压中显示窗口时把进度补上
+        try:
+            self._host._taskbar_progress_reapply()
+        except Exception:
+            pass
 
     def hideEvent(self, event):
         try:

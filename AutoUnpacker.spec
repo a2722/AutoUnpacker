@@ -39,6 +39,9 @@ hiddenimports = [
     "winerror",
     "pythoncom",
     "pywintypes",
+    # 任务栏按钮进度条（ITaskbarList3 的 Qt 封装）。运行时在函数里惰性 import，
+    # 静态分析看不到：不写进这里打包后会静默退化成「没有任务栏进度」。
+    "PyQt5.QtWinExtras",
 ]
 
 # 仓库根目录就摆着这两颗原生库：pyzbar 靠它解码二维码、libiconv 是它的依赖。

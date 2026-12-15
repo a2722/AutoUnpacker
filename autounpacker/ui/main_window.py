@@ -344,6 +344,13 @@ class MainWindow(QMainWindow):
         self.hub = hub
         self.show_event = show_event
         self.pauser = pauser
+        # 任务栏按钮进度（Windows 任务栏图标上的进度条）：解压时在任务栏按钮上
+        # 显示百分比（与下载软件一样）。QtWinExtras 不可用时对象自身静默 no-op。
+        try:
+            from .taskbar_progress import TaskbarProgress
+            self._taskbar_progress = TaskbarProgress()
+        except Exception:
+            self._taskbar_progress = None
         self.setWindowTitle("AutoUnpacker")
         # 精简模式（定稿·方案 E）：独立小窗 CompactWindow 与本窗**互斥显示**；
         # 主窗自身尺寸/布局不变（规格 §11.8）。懒建：首次切换时才构造。
@@ -1210,6 +1217,48 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=_run, daemon=True).start()
 
+    def _taskbar_window(self):
+        """当前在任务栏上有按钮的顶层窗口：精简小窗优先，其次主窗；都藏着= None。"""
+        try:
+            cw = getattr(self, "_compact_window", None)
+            if cw is not None and cw.isVisible():
+                return cw
+            if self.isVisible():
+                return self
+        except Exception:
+            pass
+        return None
+
+    def _taskbar_progress_set(self, ratio):
+        """任务栏按钮进度：ratio 0..1；None=不确定（忙碌）。绝不抛。"""
+        tp = getattr(self, "_taskbar_progress", None)
+        if tp is None:
+            return
+        try:
+            tp.set(self._taskbar_window(), ratio)
+        except Exception:
+            pass
+
+    def _taskbar_progress_clear(self):
+        """清掉任务栏按钮进度，绝不抛。"""
+        tp = getattr(self, "_taskbar_progress", None)
+        if tp is None:
+            return
+        try:
+            tp.clear()
+        except Exception:
+            pass
+
+    def _taskbar_progress_reapply(self):
+        """窗口刚显示：把上次的解压进度补到这个窗口的任务栏按钮上，绝不抛。"""
+        tp = getattr(self, "_taskbar_progress", None)
+        if tp is None:
+            return
+        try:
+            tp.reapply(self._taskbar_window())
+        except Exception:
+            pass
+
     def _progress_cb(self, ratio, layer, name):
         """解压引擎进度回调 → GUI 队列（_drain 更新进度条）。ratio=None=忙碌。"""
         try:
@@ -1270,12 +1319,14 @@ class MainWindow(QMainWindow):
             if cw is not None:
                 try:
                     cw.show_home(raise_=True)
+                    self._taskbar_progress_reapply()
                     return
                 except Exception:
                     pass
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self._taskbar_progress_reapply()
         self._process_pending_trust()
 
     def _hide_window(self):
@@ -2897,6 +2948,7 @@ class MainWindow(QMainWindow):
                 cw.show_home()
             except Exception:
                 pass
+            self._taskbar_progress_reapply()
         else:
             cw = getattr(self, "_compact_window", None)
             if cw is not None:
@@ -2910,6 +2962,7 @@ class MainWindow(QMainWindow):
                 self.activateWindow()
             except Exception:
                 pass
+            self._taskbar_progress_reapply()
             # 精简模式下启动时跳过了首批装载：切回完整界面后再补（放到事件循环空闲，
             # 先让窗口出来再缓缓填，与启动时 defer_initial_load 同一思路；幂等）。
             try:
@@ -2956,8 +3009,10 @@ class MainWindow(QMainWindow):
                     cw.show_home()
                 except Exception:
                     pass
+                self._taskbar_progress_reapply()
                 return
         self.show()
+        self._taskbar_progress_reapply()
 
     # ---------- 屏幕自适应：初始几何 / 最小尺寸 / 跨屏守卫 ----------
     def _available_geometry(self, screen=None):
@@ -3596,16 +3651,20 @@ class MainWindow(QMainWindow):
                     self.statusbar.set_progress(None)
                 except Exception:
                     pass
+                # 任务栏按钮上也显示进度（Windows 任务栏按钮进度的不确定态）
+                self._taskbar_progress_set(None)
             elif item["type"] == "progress":
                 try:
                     self.statusbar.set_progress(item.get("ratio"))
                 except Exception:
                     pass
+                self._taskbar_progress_set(item.get("ratio"))
             elif item["type"] == "progress_done":
                 try:
                     self.statusbar.clear_progress()
                 except Exception:
                     pass
+                self._taskbar_progress_clear()
             elif item["type"] == "task":
                 # 任务生命周期变化（后台线程写 tasks 表后投递）：合并为一次任务表
                 # 刷新（防抖定时器），无需切页即可看到新增/状态迁移；刷新保选中/滚动。

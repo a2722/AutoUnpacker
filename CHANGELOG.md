@@ -5,6 +5,36 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.79] - 2026-12-16
+
+> 本次小版本按「改动文件数」累加：v2.2.77 + 2 个源文件。
+
+### 修复：WinRAR 兜底只对 zip 生效（7-Zip 打不开的 RAR 直接失败）
+
+- `service.py`：WinRAR 兜底的条件去掉 `detected_format == "zip"` —— 7-Zip 打不开
+  的 RAR（例如带 64KiB 前缀的 RAR）过去会直接失败退出，不会尝试 WinRAR；现在任何
+  格式只要 7-Zip 报「打不开归档」类错误都会走 WinRAR 兜底（仍受开关 / 本机安装门控）。
+- 多段伪装 ZIP 的 `strip_embedded_zip` 剥离收窄为仅 `is_polyglot` 且格式为 zip 时
+  执行；后续纯 Python zipfile 兜底仍由 `_python_can_open` 把关（RAR 不会误进）。
+
+### 修复：WinRAR 进度卡在「进行中」/ 0%
+
+- `_total_bytes`：zipfile 打不开后（RAR 必然打不开）用同目录 `Rar.exe l -p- -c-`
+  汇总行取未压缩总大小（中文 / 英文本地化输出都已适配），拿到总量后 WinRAR 解压
+  期间按输出目录增长映射真实百分比；`Rar.exe` 缺失、调用失败、解析失败一律返回
+  None（保持旧的忙碌态，不外抛）。zip 仍走 zipfile、不启动子进程。
+- `extract` 进度循环：只有真正暂停过（`pauser.is_paused()`）才重置进度计时——旧代码
+  每轮 0.1 秒都把 `last_progress_t` 刷成 now，`now - last_progress_t >= 0.5` 永远
+  不成立，带 pauser 时 ratio 一次都不计算、进度条卡 0%。
+
+### 测试
+
+- 新增 `test_winrar_total_and_progress.py`（16 项：service 门控 3 查 / `_total_bytes`
+  中文与英文 Rar 输出样例 / 缺 Rar.exe / 异常 / 无汇总行 / zip 不调 Rar /
+  带 pauser 时仍上报 0.25 进度且单调 / pauser 注册注销成对 / 真 Rar.exe 冒烟）。
+- 全量离线套件：**235** 个测试文件，4 个已知失败（`test_dead_share_flow`、
+  `test_need_code_gate`、`test_pyzip_subprocess`、`test_ui_widgets_m2`）。
+
 ## [2.2.77] - 2026-12-14
 
 > 本次小版本按「改动文件数」累加：v2.2.76 + 1 个源文件。

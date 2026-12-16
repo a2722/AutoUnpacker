@@ -5,6 +5,36 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.80] - 2026-12-16
+
+> 本次小版本按「改动文件数」累加：v2.2.79 + 1 个源文件。
+
+### 修复：提升阶段消除「完全同名的多余嵌套」（a/a/...）
+
+- 真机案例：源 `341.5.mp4` 解到 `E:\test\341.5`（输出目录 = 源去扩展名同名），
+  包内顶层文件夹也叫 `341.5` → 解完是 `E:\test\341.5\341.5\<内容>`。提升阶段
+  `promote_to` 拼出的 `dest` 正好就是 output_dir 自己 → 判成 `same_place`（内容
+  已到位）→ 原样保留，多出一层永远没用的同名外壳。
+- 新增 `_collapse_same_name_nesting(output_dir)`（`extraction/post.py`）：
+  - output_dir 顶层**恰好只有 1 个文件夹**、且与 output_dir **完全同名**（不分
+    大小写）→ 把它当多余外壳：外壳先改名让出原路径（多层同名时里层子目录也叫同名，
+    改名后里层才能落回原路径），把内容逐个搬上来，删掉临时空壳；
+  - 搬完若又是「唯一 + 同名」继续，多层同名一并消（最多 32 层）；
+  - 某层除了同名里层还有别的东西 → 停手，不冒险搬；
+  - 任何异常不外抛（搬一半时尽量收回空壳 / 改名回原名）。
+- `promote_extracted_content`：`same_place` 分支命中上述条件时调用它，消除了就把
+  `promoted` 指回 output_dir 本身，备注追加「（已消除同名多余嵌套 N 层）」。
+- 不同名 / 不止一个条目 / 顶层还有文件：行为与旧完全一致。
+
+### 测试
+
+- 新增 `test_promote_same_name_nest.py`（25 项：单层 / 三层同名、`delete_src=True`
+  只回收源文件不回收 output_dir 且 hook 被调、不同名回归、同名但里层还有别的东西
+  只消一层、同名但顶层有文件不提升、`Foo/foo` 大小写视为同名、空壳与停手边界）。
+- 既有 7 个 promote 相关测试全过；全量离线套件：**236** 个测试文件，4 个已知失败
+  （`test_dead_share_flow`、`test_need_code_gate`、`test_pyzip_subprocess`、
+  `test_ui_widgets_m2`）。
+
 ## [2.2.79] - 2026-12-16
 
 > 本次小版本按「改动文件数」累加：v2.2.77 + 2 个源文件。

@@ -5,6 +5,37 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.76] - 2026-12-14
+
+> 本次小版本按「改动文件数」累加：v2.2.73 + 3 个源文件。
+
+### 新增：解压时在任务栏按钮上显示进度
+
+任务栏里的 AutoUnpacker 按钮显示 Windows 原生进度覆盖（`ITaskbarList3` 的
+`SetProgressState` / `SetProgressValue`），与下载软件一样，解压结束自动消失。
+
+- 新增 `ui/taskbar_progress.py`：`TaskbarProgress` 封装 `QWinTaskbarButton`
+  （Qt 5.15 自带，无新依赖）。
+  - `ratio` 0..1 → 进度条 + 百分比；`ratio=None` → 不确定进度（忙碌）；
+  - 主窗 / 精简小窗都藏在托盘时只记状态，窗口重新显示时 `reapply` 补上
+    （藏在托盘再唤出来、主窗 ⇄ 精简小窗切换，进度不丢）；
+  - 每个顶层窗口各自一个按钮；QtWinExtras 不可用 / 句柄未建 / 内部异常
+    一律静默 no-op，绝不影响解压主流程。
+- `main_window.py`：`_drain` 的三个进度分支（`progress_start` / `progress` /
+  `progress_done`）在更新状态栏的同时更新任务栏进度；显示窗口后补一次 `reapply`。
+- `ui/compact/window.py`：精简小窗 `showEvent` 补一次 `reapply`。
+- `AutoUnpacker.spec`：`hiddenimports` 加 `PyQt5.QtWinExtras`（惰性 import，静态
+  分析看不到；不加进 exe 后会静默没有任务栏进度）。
+
+### 测试
+
+- 新增 `test_taskbar_progress.py`（29 项：百分比 / 不确定态 / 越界钳制 / clear /
+  隐藏只记状态 + reapply / 同窗复用 / 异常吞掉 / 缺模块降级 / 句柄懒创建 /
+  主窗接线 / 选窗逻辑 / spec hiddenimports / 精简小窗 showEvent /
+  真实 QWinTaskbarButton 冒烟）。
+- 全量离线套件：**233** 个测试文件，4 个已知失败（`test_dead_share_flow`、
+  `test_need_code_gate`、`test_pyzip_subprocess`、`test_ui_widgets_m2`）。
+
 ## [2.2.73] - 2026-12-14
 
 > 本次小版本按「改动文件数」累加：v2.2.62 + 11 个源文件。

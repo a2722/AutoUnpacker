@@ -1092,16 +1092,41 @@ class WinRarEngine:
         self.path = Path(path)
 
     def _total_bytes(self, archive):
-        """从 zipfile 读未压缩总量作进度分母（WinRAR CLI 无机器可读进度）。
+        """读未压缩总量作进度分母（zipfile → 同目录 Rar.exe 清单兜底）。
 
-        只读中心目录（不解压），失败返回 None（进度退化为忙碌态）。"""
+        只读中心目录（不解压），失败返回 None（进度退化为忙碌态）。
+        RAR 走 WinRAR 兜底时 zipfile 打不开（7z 也打不开），过去因此 total=None
+        → progress_cb 永远只收到 None → 任务栏进度条卡在「进行中」。这里补一条
+        `Rar.exe l` 汇总行解析（RAR 与 WinRAR 同目录，控制台版），拿到未压缩
+        总大小后 WinRAR 解压期间就能按输出目录增长映射出真实百分比。
+        """
         try:
             with zipfile.ZipFile(archive) as zf:
                 total = sum(int(i.file_size) for i in zf.infolist()
                             if not i.is_dir())
-            return total or None
+            if total:
+                return total
         except Exception:
-            return None
+            pass
+        try:
+            rar_exe = Path(self.path).with_name("Rar.exe")
+            if not rar_exe.is_file():
+                return None
+            p = subprocess.run(
+                [str(rar_exe), "l", "-p-", "-c-", str(archive)],
+                capture_output=True, timeout=60,
+                creationflags=CREATE_NO_WINDOW)
+            out = (p.stdout or b"").decode("mbcs", "replace")
+            for line in reversed(out.splitlines()):
+                parts = line.split()
+                if (len(parts) >= 2 and parts[0].isdigit()
+                        and parts[1].isdigit()):
+                    val = int(parts[0])
+                    if val > 0:
+                        return val
+        except Exception:
+            pass
+        return None
 
     # WinRAR 按扩展名认归档：伪装文件（如 xxx.mp4 实为 ZIP）直接被拒（实测 rc=1）。
     # 故喂给 WinRAR 前，若源扩展名不是压缩包后缀，用**同盘硬链接**造一个带
@@ -1206,8 +1231,17 @@ class WinRarEngine:
                                 proc.kill()
                                 aborted = True
                                 break
+                            try:
+                                was_paused = bool(pauser.is_paused())
+                            except Exception:
+                                was_paused = False
                             pauser.wait_if_paused()
-                            last_progress_t = time.time()
+                            # 只有真的暂停过才重置进度计时：旧代码每轮 0.1s 都把
+                            # last_progress_t 刷成 now，导致 pauser 存在时
+                            # now - last_progress_t 永远 < 0.5，ratio 一次都不计算，
+                            # 进度条卡在 0%（真机 2026-12-16 实测）。
+                            if was_paused:
+                                last_progress_t = time.time()
                         if proc.poll() is not None:
                             break
                         now = time.time()

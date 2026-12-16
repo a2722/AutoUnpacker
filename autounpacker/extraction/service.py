@@ -488,11 +488,11 @@ class ExtractService:
                 result, span_gap = self._retry_spanned_zip(
                     result, item["archive"], layer_task, depth)
             if (not result["success"]
-                    and info["detected_format"] == "zip"
                     and isinstance(self.engine, SevenZipEngine)
                     and is_zip_open_error(result_raw_error(result))):
                 fallback_attempts = []
-                if info.get("is_polyglot"):
+                if (info.get("is_polyglot")
+                        and info.get("detected_format") == "zip"):
                     stripped = strip_embedded_zip(item["archive"], self.temp_root)
                     if stripped:
                         self.emit(f"[第{depth}层] 7-Zip 打不开多段伪装 ZIP（可能是 ZIP64/大文件偏移），剥离伪装头后重试")

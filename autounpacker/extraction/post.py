@@ -784,6 +784,123 @@ def _is_within(path, root):
         return True
 
 
+def _nest_note(collapsed, err):
+    """提升备注里「同名多余嵌套」的附言。"""
+    if collapsed:
+        return f"（已消除同名多余嵌套 {collapsed} 层）"
+    if err:
+        return f"（同名嵌套消除中断: {err}）"
+    return ""
+
+
+def _collapse_same_name_nesting(output_dir, limit=32):
+    """消除「完全同名的多余嵌套」：把 output_dir/<同名>/<同名>/… 的内容一层层搬上来。
+
+    真机 2026-12-16：E:\\test\\341.5\\341.5\\…（源 341.5.mp4 解出的包内顶层也叫
+    341.5）—— 提升阶段判成 same_place（提升目标 == 输出目录）就原样留着，结果
+    多了一层永远没用的同名外壳。
+
+    只动「唯一且同名」的目录：output_dir 顶层恰好只有 1 个文件夹、它和 output_dir
+    **完全同名**（不分大小写）才把它的内容搬上来并删掉那层空壳；搬完若又是
+    「唯一且同名」就继续（多层同名一并消，最多 limit 层）。某层除了这个同名
+    里层之外还有别的东西就立刻停手（不冒险搬）。
+
+    多层同名（a/a/a）时，里层的同名子目录名字和外壳一样 —— 直接把外壳内容往
+    上搬会撞上「目标就是外壳自己」。所以每一层先把外壳改名成临时名（让出
+    原路径），再把临时目录里的条目逐个搬到 output_dir，最后删掉临时目录。
+    这样「外壳内容里有同名子目录」也能正常落位成 output_dir/<同名>/（只是少
+    了一层外壳，而不是把里层合并进外壳）。
+
+    返回 (消除层数, 错误或 None)；任何异常都不外抛。
+    """
+    target = Path(output_dir)
+    try:
+        key = os.path.normcase(target.name)
+    except Exception:
+        return 0, None
+    if not key:
+        return 0, None
+    collapsed = 0
+    err = None
+    while collapsed < limit:
+        try:
+            entries = list(target.iterdir())
+        except OSError as e:
+            err = e
+            break
+        if len(entries) != 1:
+            break
+        inner = entries[0]
+        try:
+            if not inner.is_dir():
+                break
+        except OSError:
+            break
+        if os.path.normcase(inner.name) != key:
+            break
+        # 1) 外壳改名让出原路径（多层同名时里层子目录也叫这个名字）
+        temp = None
+        for _ in range(50):
+            cand = target / (".aunest_" + uuid.uuid4().hex[:10])
+            try:
+                if not exists_long(cand):
+                    temp = cand
+                    break
+            except Exception:
+                temp = cand
+                break
+        if temp is None:
+            err = "无法生成临时目录名"
+            break
+        try:
+            os.rename(long_path(inner), long_path(temp))
+        except OSError as e:
+            err = e
+            break
+        # 2) 把临时目录里的条目逐个搬到 output_dir（同名子目录此时能落到原路径上）
+        try:
+            children = list(temp.iterdir())
+        except OSError as e:
+            err = e
+            try:
+                os.rename(long_path(temp), long_path(inner))
+            except OSError:
+                pass
+            break
+        moved_all = True
+        for child in children:
+            dest = target / child.name
+            try:
+                if exists_long(dest):
+                    moved_all = False
+                    err = err or OSError(f"目标已存在: {dest.name}")
+                    break
+                shutil.move(long_path(child), long_path(dest))
+            except OSError as e:
+                err = e
+                moved_all = False
+                break
+        if not moved_all:
+            # 搬了一半：空的临时目录收回去；还有残留就改名回原名（内容不丢）
+            try:
+                temp.rmdir()
+            except OSError:
+                try:
+                    if not exists_long(inner):
+                        os.rename(long_path(temp), long_path(inner))
+                except OSError:
+                    pass
+            break
+        # 3) 删掉临时空壳
+        try:
+            temp.rmdir()
+        except OSError as e:
+            err = e
+            break
+        collapsed += 1
+    return collapsed, err
+
+
 def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=False,
                               delete_src=False, permanent_fallback=True,
                               quarantine_root=None, pre_hook=None, extra_targets=None):
@@ -836,6 +953,7 @@ def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=F
         same_place = False
 
     promoted = None
+    collapsed_nest, nest_err = 0, None
     pre_recycled, pre_failed = [], []
     qmap = []            # 本函数累计的隔离区地图（pre + 主回收两段）
     occupies_source = False
@@ -885,6 +1003,18 @@ def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=F
                         "note": f"提升失败: {e}"}
     else:
         promoted = str(src_dir)
+        # 「完全同名的多余嵌套」：输出目录顶层唯一文件夹与输出目录完全同名
+        # （如 ...\\341.5\\341.5）→ 它就是个多余的外壳，把内容一层层搬上来、
+        # 删掉里层空壳（多层同名一并消）。不同名 / 不止一个条目则保持原样。
+        try:
+            _same_name_nest = (os.path.normcase(src_dir.name)
+                               == os.path.normcase(output_dir.name))
+        except Exception:
+            _same_name_nest = False
+        if _same_name_nest:
+            collapsed_nest, nest_err = _collapse_same_name_nesting(output_dir)
+            if collapsed_nest:
+                promoted = str(output_dir)
 
     # delete_source=False：只完成内容提升，绝不回收源文件与分卷；提升后已空掉的
     # 输出目录用原地清理（空目录）而非回收，确保源数据一定留在原位。
@@ -893,7 +1023,8 @@ def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=F
             remove_empty_dirs(output_dir)
         return {"promoted": promoted, "recycled": list(pre_recycled),
                 "hook_called": False,
-                "note": f"已提升 {Path(promoted).name}，保留源文件与分卷"}
+                "note": (f"已提升 {Path(promoted).name}，保留源文件与分卷"
+                         + _nest_note(collapsed_nest, nest_err))}
 
     # 源文件路径已被提升后的文件夹复用（occupies_source）时，该路径此刻是成品
     # 目录，不能再当源文件回收（否则会把刚提升出来的内容一起删掉）。
@@ -968,7 +1099,8 @@ def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=F
 
     removed, kept = _failed_outcome(failed)
     note = (f"已提升 {Path(promoted).name}，回收源文件与中间文件共 "
-            f"{len(recycled) + len(failed)} 个（永久删除 {removed}，保留 {kept}）")
+            f"{len(recycled) + len(failed)} 个（永久删除 {removed}，保留 {kept}）"
+            + _nest_note(collapsed_nest, nest_err))
     return {"promoted": promoted, "recycled": recycled, "hook_called": True, "note": note}
 
 

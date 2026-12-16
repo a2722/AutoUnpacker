@@ -8,6 +8,7 @@ SevenZipEngine（解压主循环与进度上报）、PauseController（NtSuspend
 """
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -310,7 +311,11 @@ class PauseController:
 
 
 def _dir_size(path):
-    """目录下所有文件字节数总和（估算解压进度用）。失败返回 0。"""
+    """目录下所有文件字节数总和（估算解压进度用）。失败返回 0。
+
+    注意（2026-12-14 实测）：7-Zip 建输出文件时**先预分配满长度再写数据**，
+    `st_size` 一开始就是最终大小 —— 用它算比例只能得到 0% → 50% → 100% 这种
+    台阶。所以 7z 引擎已改走 `-bsp1` 自己的百分比，这里只在还没收到进度行时兜底。"""
     total = 0
     try:
         for root, _dirs, files in os.walk(path):
@@ -892,7 +897,9 @@ class SevenZipEngine:
             # 密码经 stdin 管道传递：7z 不带 -p（裸 -p 会走控制台读密码，
             # 管道读不到），省略 -p 时遇到加密归档才会从 stdin 读一行密码。
             # 任务管理器/WMI 只能看到进程命令行，看不到 stdin 内容。
-            args = ["x", str(archive), f"-o{out}", "-y"]
+            # -bsp1：把 7-Zip 自己的百分比进度写到 stdout（按「已处理字节」算，
+            # 不受输出文件预分配影响；实测 300MB LZMA2 每 ~0.2s 一档：0/10/25/41/…）。
+            args = ["x", str(archive), f"-o{out}", "-y", "-bsp1"]
             cmd = " ".join([str(self.path)] + args)
             try:
                 proc = subprocess.Popen(
@@ -915,18 +922,53 @@ class SevenZipEngine:
             if pauser is not None:
                 pauser.register(proc, task_id)
             buf = []
+            # -bsp1 的百分比（0..100）；None = 还没收到任何进度行
+            pct_state = [None]
+            _pct_re = re.compile(r"^\s*(\d{1,3})%(?:\s|$)")
+
+            def _feed(chunk):
+                """一条输出片段（\r 或 \n 结尾）：百分比行只喂进度，其余原样进日志。"""
+                s = _decode_7z(bytes(chunk)).strip()
+                if not s:
+                    return
+                m = _pct_re.match(s)
+                if m:
+                    try:
+                        p = int(m.group(1))
+                    except ValueError:
+                        return
+                    if 0 <= p <= 100:
+                        pct_state[0] = p
+                    return
+                buf.append(s + "\n")
 
             def _drain():
+                """读 7z stdout。
+
+                不能 `for raw in proc.stdout`：那按 \n 切行，而 7z 的进度输出只用
+                \r 分隔（解压大文件中途可以几秒没有一个 \n），按行读会把整批进度
+                攒到结束才一起吐出来。这里按 \r / \n 字节切片段（两者都 < 0x40，
+                不会落在 GBK 双字节的尾字节区间），边到边喂。
+                """
                 try:
-                    for raw in proc.stdout:
-                        # 7-Zip 在中文 Windows 上输出 GBK 编码，按 UTF-8 解码会
-                        # 变成乱码，导致 "正在使用此文件/进程无法访问" 等中文
-                        # 错误串匹配失效（解压失败被误判为永久失败而非重试）。
-                        # 先试 GBK（中文系统默认），再回退 UTF-8。
-                        try:
-                            buf.append(raw.decode("gbk"))
-                        except (UnicodeDecodeError, UnicodeError):
-                            buf.append(raw.decode("utf-8", "replace"))
+                    read = getattr(proc.stdout, "read1", None)
+                    if read is None:
+                        # 只可迭代的流（测试替身 iter(()) 之类）：退回逐行
+                        for raw in proc.stdout:
+                            _feed(raw)
+                        return
+                    pend = b""
+                    while True:
+                        data = read(65536)
+                        if not data:
+                            break
+                        pend += data
+                        parts = re.split(rb"[\r\n]", pend)
+                        pend = parts.pop()
+                        for raw in parts:
+                            _feed(raw)
+                    if pend:
+                        _feed(pend)
                 except Exception:
                     pass
             th = threading.Thread(target=_drain, daemon=True)
@@ -948,14 +990,25 @@ class SevenZipEngine:
                     if proc.poll() is not None:
                         break
                     now = time.time()
-                    if total and now - last_progress_t >= 0.25:
+                    if total and now - last_progress_t >= 0.1:
                         last_progress_t = now
-                        ratio = min(0.999, _dir_size(out) / total)
+                        _pct = pct_state[0]
+                        if _pct is not None:
+                            # 7-Zip 自己的百分比（按已处理字节算）：不会再出现
+                            # 0% → 50% → 100% 的台阶（7-Zip 建输出文件时先把长度
+                            # 设成最终大小，st_size 瞬间拉满）。
+                            ratio = min(0.999, _pct / 100.0)
+                        else:
+                            # 还没收到进度行（刚启动 / 被暂停）：退回目录体积估算
+                            try:
+                                ratio = min(0.999, _dir_size(out) / total)
+                            except Exception:
+                                ratio = last_ratio
                         if ratio != last_ratio:
                             last_ratio = ratio
                             if progress_cb is not None:
                                 progress_cb(ratio, layer, archive.name)
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 rc = proc.wait()
             finally:
                 if pauser is not None:

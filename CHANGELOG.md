@@ -5,6 +5,66 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.87] - 2026-12-18
+
+> 本次小版本按「改动文件数」累加：v2.2.80 + 7 个源文件
+> （`monitor/watcher.py`、`baidu/manifest.py`、`baidu/task.py`、`monitor/clipboard.py`、
+> `ui/window/share_flow.py`、`ui/main_window.py`、`ui/dialogs/common.py`）。
+
+### 修复 A：Chrome 保存对话框直写文件时的「落盘空窗」半截文件被解（`monitor/watcher.py`）
+
+真机 2026-12-17：`合集8698_1217_231729.rar`（Chrome 保存对话框下载，直接写目标
+文件名、没有 `.crdownload` 同伴）出现时是 0 字节，程序立刻开工 → 7z/WinRAR 对着
+0 字节报「不是压缩包或已损坏」→ failed + 回退中间目录；5 秒后 Chrome 才写出 526
+字节（RAR5 加密头）。失败兜底 `_download_warm` 首调 `prev=None`、size≠0、无同伴
+→ 判不热 → 当终态失败。
+
+- 新增落盘稳定闸门 `_settle_gate`：新出现文件 0 字节 / 比上次变大 / 稳定不足
+  `SETTLE_SEC`(3s) → 静默 defer（不解压、不建任务、不记日志、不发通知、不发队列
+  消息、不进 seen）；稳定够久才交给 `_handle`；首次见到即非 0 的文件不拖延；
+  任何异常一律放行。`_poll` 初次扫描与新出现文件两条路径接线。
+- `_handle`：0 字节文件静默返回 `"defer"`（拖入等其它入口也兜住）。
+- `_handle`：解压尝试开始时把源文件身份（size+mtime）写进 `_hot_sig` —— 失败
+  兜底 `_download_warm` 据此判断「解压期间又长大了」→ 有界热重试（修掉
+  `prev=None` 首见盲区，不改其「不看 mtime」的原取舍）。
+
+### 修复 B：连续复制「提取码 ↔ 链接」按复制顺序配对 + 提取码小窗智能粘贴
+
+真机 2026-12-18 19:00：复制顺序 `tqnq` → 图床链接1 → `2ptq` → 图床链接2（间隔
+很短）。抓图床/解码/抓分享页耗几十秒：链接1 处理时按「最近 120s 内最新 4 位文本」
+套上了后面才复制的 `2ptq` → verify `errno=-9`；链接2 处理时 `since_ts=上一条记录
+时刻` 又把更早复制的 `2ptq` 排除 → 「未找到可用候选」→ 无码探测 → 弹提取码小窗；
+小窗里带杂文本的剪贴板被 4 位校验器整条拒掉，Ctrl+V 没反应。
+
+- `baidu/manifest.py` 新增 `fresh_code_for_link(history, link_ts, used_ts, ttl, now)`：
+  以「链接被复制那一刻」为锚点，按复制顺序配对、一个码只用一次——先码后链取
+  link_ts 之前最近的未用码；否则取之后最早的未用码。两种复制习惯都各归各位，
+  处理延迟多久都不影响。
+- `monitor/clipboard.py`：worker 记当前项的复制时刻（`text`=该文本捕获 ts；
+  `image` 队列项改为 `("image", image, ts)`）→ `_dispatch_baidu_share` 把 ts 随
+  raw 存进 `_share_link_ts[raw]`（签名不变，旧单参替身兼容）→ `_handle_baidu_share`
+  有锚点走 `_ordered_code_for_link`（`code_source="paired"`），无锚点（拖入/直接
+  调用/旧路径）仍走旧 `since_ts` 口径（`code_source="recent"`）。
+- `ui/window/share_flow.py` / `ui/main_window.py`：`paired` 视为权威来源（手动
+  Alt+2/Alt+3 不再把配对好的码当猜测重查丢弃/覆盖）。
+- `ui/dialogs/common.py`：`_CodeLineEdit` 智能粘贴（Ctrl+V / Shift+Insert / 右键
+  「粘贴提取码」）用 `extract_share_code_from_text` 从任意剪贴板文本抠 4 位码
+  （整段 4 位、「提取码/密码/pwd/code…」后 4 位、含中文文本里唯一 4 位独立
+  token；纯英文不猜）。
+
+### 测试
+
+- 新增 `test_settle_gate.py`（37 项：闸门单元 / 假钟 `_poll` 集成断言等待期零
+  日志零通知零队列消息 / `_handle` 0 字节静默 defer / 解压开始记录身份 / 源码
+  接线）。
+- 新增 `test_code_link_pairing.py`（63 项：配对矩阵含两种顺序/已用码/TTL/畸形、
+  `_handle_baidu_share` 两条链接配对与第三条无候选、无锚点旧口径回归、文本内嵌
+  码优先、`_effective_share_code` 认 paired、`_CodeLineEdit` 智能粘贴全分支）。
+- `test_download_warm_retry.py` 保持原样全过；`test_long_path_output_count.py`
+  的 A1「复现」检查改为按本机 `LongPathsEnabled` 自适应。
+- 全量离线套件：**238** 个测试文件，4 个已知失败（`test_dead_share_flow`、
+  `test_need_code_gate`、`test_pyzip_subprocess`、`test_ui_widgets_m2`）。
+
 ## [2.2.80] - 2026-12-16
 
 > 本次小版本按「改动文件数」累加：v2.2.79 + 1 个源文件。

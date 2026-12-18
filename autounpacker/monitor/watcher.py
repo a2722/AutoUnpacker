@@ -279,6 +279,10 @@ class FolderWatcher(threading.Thread):
     HOT_WINDOW = 90
     # 该空窗内的可重试次数（每次 defer 交给下一轮轮询，默认 2s/轮 ≈ 最多 12s+）
     HOT_RETRY_MAX = 8
+    # 落盘稳定闸门（真机 2026-12-17）：新出现的文件大小需连续稳定这么久（秒）才
+    # 交给 _handle —— Chrome 保存对话框直接写目标文件名（无 .crdownload 同伴），
+    # 文件刚建出来是 0 字节，随后才慢慢把内容落齐。
+    SETTLE_SEC = 3.0
     # 同目录里出现这些后缀 = 还在下载（Chrome/Edge/网盘客户端/浏览器另存为）
     HOT_SUFFIXES = (".crdownload", ".part", ".opdownload", ".downloading",
                     ".partial", ".!ut")
@@ -342,6 +346,9 @@ class FolderWatcher(threading.Thread):
         self._hot_retry = {}
         # 上一轮看到的大小 {abs_path: (size, mtime)}：用于判断「还在增长」
         self._hot_sig = {}
+        # 落盘稳定闸门状态 {abs_path: (size, 该大小首次被看到的时刻)}：
+        # 0 字节 / 还在长大 / 刚稳定不到 SETTLE_SEC 的文件静默 defer（见 _settle_gate）
+        self._settle = {}
         self._inflight_wait_log = {}  # 已在解压中的日志节流 {abs_path: ts}
         # P1-14（选项 D）磁盘空间闸门：已发过「空间不足」提醒的监听目录 norm_path。
         # 低空间期间同一目录只记一次日志 / 发一次通知；空间恢复后清除并记一次
@@ -812,7 +819,11 @@ class FolderWatcher(threading.Thread):
             # 分卷未到齐的保持不在 seen，下一轮再查。
             deferred = set()
             for name in sorted(current):
-                if self._handle(watch / name, wc, initial_scan=True) == "defer":
+                _fp0 = watch / name
+                if self._settle_gate(_fp0):
+                    deferred.add(name)
+                    continue
+                if self._handle(_fp0, wc, initial_scan=True) == "defer":
                     deferred.add(name)
             self.seen[key] = current - deferred
             # 记录初次扫描后仍在 seen 中的文件身份，避免下一轮被误判为「身份变了」
@@ -996,7 +1007,12 @@ class FolderWatcher(threading.Thread):
             ident_map[name] = ident
         # 再处理新出现的文件
         for name in sorted(new):
-            res = self._handle(watch / name, wc)
+            _fp0 = watch / name
+            if self._settle_gate(_fp0):
+                # 刚出现/还在落盘（0 字节或还在长大）：静默等待，不解压也不记日志
+                deferred.add(name)
+                continue
+            res = self._handle(_fp0, wc)
             if res == "defer":
                 deferred.add(name)
             elif res == "skip":
@@ -1014,6 +1030,14 @@ class FolderWatcher(threading.Thread):
                 ident_map.pop(name, None)
                 self._rewalk.pop((key, name), None)       # 文件离开 seen：churn 计数复位
                 self._slow_recheck.pop((key, name), None)  # 文件离开 seen：慢速复查清理
+        if self._settle:
+            # 落盘等待表：文件已消失的条目清掉（避免长期占内存）
+            for _sk in list(self._settle):
+                try:
+                    if not os.path.exists(_sk):
+                        self._settle.pop(_sk, None)
+                except OSError:
+                    self._settle.pop(_sk, None)
         for name in self.seen[key]:
             if name not in ident_map:
                 ident = self._identity_safe(watch / name)
@@ -2037,6 +2061,15 @@ class FolderWatcher(threading.Thread):
             self.hub.log(f"下载未完成，暂不解压（等待后缀消失）: {name}")
             self._set_dir_state(wc.get("path"), "waiting", name=name)
             return "done"
+        # 0 字节 = 下载器/浏览器刚建出文件名，内容还没落盘（真机 2026-12-17：
+        # Chrome 保存对话框直写目标文件，扫描到 0 字节就开工 → 7z 对着 0 字节
+        # 报「不是压缩包或已损坏」→ failed + 把空目录移入回收站）。静默 defer：
+        # 不解压、不建任务、不记日志、不发通知、不设 waiting 状态，等下一轮。
+        try:
+            if fp.stat().st_size == 0:
+                return "defer"
+        except OSError:
+            pass
         # 本程序自己的临时产物（WinRAR 友好硬链接等）绝不重复解压
         if _is_internal_temp_artifact(name):
             self.hub.log(f"跳过本程序的临时解压产物（避免同一内容被解两份）: {name}")
@@ -2147,6 +2180,16 @@ class FolderWatcher(threading.Thread):
             self._traced_touch(abs_fp)   # LRU：命中即刷新，避免活跃条目被淘汰
             return "done"
         self._traced_put(abs_fp, ident)
+        # 记录本次解压尝试开始时的身份（大小+mtime）：失败兜底 _download_warm 据此
+        # 判断「解压期间文件是否又长大了」。真机 2026-12-17 的首见盲区：Chrome 保存
+        # 对话框直写目标文件名（无 .crdownload 同伴），失败兜底被调时 _hot_sig 里
+        # prev 恒为 None → 只看大小变化永远判不出「刚才还在写」→ 半截文件被当终态
+        # 失败。现在以「尝试开始时的尺寸」为对照：解压期间变大了 = 还在写 → 重试。
+        if ident is not None:
+            try:
+                self._hot_sig[abs_fp] = tuple(ident)
+            except Exception:
+                pass
         # 只给最初始源文件建立删除回溯记录（多层解压产生的次级中间文件不标记）
         record = None
         if not traced:
@@ -2700,6 +2743,60 @@ class FolderWatcher(threading.Thread):
             self.hub.log(f"同一文件正在解压中，跳过本次重复触发: {fp.name}")
         except Exception:
             pass
+
+    def _settle_gate(self, fp, now=None):
+        """落盘稳定闸门：新出现的文件是否「还没落盘完成」→ True=静默 defer。
+
+        真机 2026-12-17（`合集8698_1217_231729.rar`，Chrome 保存对话框下载）：文件
+        出现时是 0 字节，程序立刻开工，7z 对着 0 字节报「不是压缩包或已损坏」→
+        failed + 回退；Chrome 5 秒后才写到 526 字节。这类下载**直接写目标文件名**
+        （没有 .crdownload/.part 同伴），只能看文件自身：
+          1) size == 0 → 刚建名，静默等；
+          2) 比上次记录的大小变了（长大了）→ 还在写，重新计时继续等；
+          3) 大小没变但距首次看到该大小不足 SETTLE_SEC → 继续等（跨轮确认稳定）；
+          4) 大小稳定 ≥ SETTLE_SEC → 放行。
+        第一次见到就是非 0 的文件不拖延（保持旧行为，避免破坏既有「写入即处理」
+        的路径），只把身份记进 _hot_sig，供失败兜底的「刚才还在长」对照。
+
+        等待期间**零操作**：不解压、不建任务、不记日志、不发通知、不改目录状态。
+        任何异常一律放行（绝不因为闸门自身出错卡住解压）。
+        """
+        try:
+            st = fp.stat()
+            size, mtime = st.st_size, st.st_mtime
+        except OSError:
+            return False
+        if now is None:
+            now = time.time()
+        try:
+            key = self._norm_path(fp)
+        except Exception:
+            return False
+        if size == 0:
+            prev = self._settle.get(key)
+            if prev is None or prev[0] != 0:
+                self._settle[key] = (0, now)
+            self._hot_sig[key] = (size, mtime)
+            return True
+        prev = self._settle.get(key)
+        if prev is None:
+            # 首次见到（非 0）：记下身份给失败兜底对照，不拖延
+            try:
+                self._hot_sig[key] = (size, mtime)
+            except Exception:
+                pass
+            return False
+        if prev[0] != size:
+            self._settle[key] = (size, now)
+            try:
+                self._hot_sig[key] = (size, mtime)
+            except Exception:
+                pass
+            return True
+        if now - prev[1] < self.SETTLE_SEC:
+            return True
+        self._settle.pop(key, None)
+        return False
 
     def _download_warm(self, fp):
         """源文件是否「刚出现、可能还在写」—— 下载器空窗判定（绝不抛异常）。

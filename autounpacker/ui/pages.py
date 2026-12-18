@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """工作台页面组件（M3）：TaskPage / LogPage / StatusBar。
 
-职责：- TaskPage（原型 11 主区）：队列/历史任务表 + 该任务日志（当前任务/全部）+ 行内操作
+职责：- TaskPage（原型 11 主区）：统一视图分段（队列/历史/失败）任务表 + 该任务日志 + 行内操作
 - LogPage（原型 13）：级别/路径/搜索三滤镜日志页 + 今日统计卡 + 需要处理面板
 - StatusBar（原型 11 底栏）：左状态区（监听/轮询/进行中/失败聚合/快捷键）+ 右纵向播报
 关键入口：TaskPage / LogPage / StatusBar /
@@ -39,6 +39,8 @@ LOG_LEVEL_BUCKETS = {
 
 # 空态文案（原型只给了 .empty 样式、没有具体文案；这里按同一语气补齐）
 EMPTY_TASKS = "暂无任务 · 把压缩包拖进窗口或放进监听目录即可开始"
+EMPTY_HISTORY_TASKS = "暂无历史任务 · 解压完成、失败或取消后会出现在这里"
+EMPTY_FAILED_TASKS = "没有失败的任务 · 当前一切正常"
 EMPTY_TASK_LOG = "在上方选择一个任务，查看它自己的日志"
 EMPTY_TASK_LOG_EMPTY = "该任务暂无日志记录"
 EMPTY_LOG = "暂无日志 · 监听、解压与分享的记录都会出现在这里"
@@ -286,7 +288,12 @@ class _QueueLogSplitter(QSplitter):
 
 
 class TaskPage(QWidget):
-    """任务页：队列/历史表 + 失败过滤 + 「该任务日志」（全部 / 当前任务，默认全部）。
+    """任务页：一个「队列 / 历史 / 失败」视图分段统管范围与失败过滤 + 该任务日志。
+
+    三个视图互斥（单层单选，不再把「范围」和「失败」拆成两组互相打架的分段）：
+      - 队列：queued / extracting / need_password（scope="queue", 不过滤结果）
+      - 历史：done / failed / canceled（scope="history", 不过滤结果）
+      - 失败：全部 failed 任务（result_filter="failed"，覆盖范围；保留上次范围以便退出时回去）
 
     只持有状态与控件；任务/日志数据的装载由宿主 MainWindow 完成（便于打桩测试）。
     信号：taskActivated(task_id) / taskDoubleClicked(task_id) / taskDeselected() /
@@ -321,21 +328,25 @@ class TaskPage(QWidget):
         root.setContentsMargins(12, 12, 12, 10)
         root.setSpacing(10)
 
-        # 第一行：队列/历史 · 统计 micro · 全部/失败 · 刷新
+        # 第一行：统一视图分段（队列 / 历史 / 失败）· 统计 micro · 批量移除 · 刷新 · 更多
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.seg_scope = SegControl(self)
-        self.seg_scope.set_items([("队列 0", "queue"), ("历史 0", "history")])
-        self.seg_scope.currentChanged.connect(self._on_scope)
-        row.addWidget(self.seg_scope)
+        self.seg_view = SegControl(self)
+        self.seg_view.setObjectName("taskViewSeg")
+        self.seg_view.set_items([("队列 0", "queue"), ("历史 0", "history"),
+                                 ("失败 0", "failed")])
+        self.seg_view.currentChanged.connect(self._on_view)
+        for _d, _b in self.seg_view._buttons:
+            _b.setToolTip({
+                "queue": "队列：正在排队、解压中、等待密码的任务",
+                "history": "历史：已完成、失败或已取消的任务",
+                "failed": "失败：所有解压失败的任务（跨队列与历史）",
+            }.get(_d, ""))
+        row.addWidget(self.seg_view)
         self.stats_label = QLabel("", self)
         self.stats_label.setObjectName("stripHint")
         row.addWidget(self.stats_label)
         row.addStretch(1)
-        self.seg_result = SegControl(self)
-        self.seg_result.set_items([("全部", "all"), ("失败 0", "failed")])
-        self.seg_result.currentChanged.connect(self._on_result)
-        row.addWidget(self.seg_result)
         # 批量「从队列移除」：任务表出现多选（>=2 行）才显示，日常 0/1 选中永远隐藏。
         # 只经既有行内动作信号（kind="ignore"）派发，宿主 _ignore_task 是唯一实现。
         self.bulk_remove_btn = QPushButton("从队列移除", self)
@@ -474,6 +485,10 @@ class TaskPage(QWidget):
     def result_filter(self):
         return self._result_failed
 
+    def view(self):
+        """当前视图："queue" / "history" / "failed"（失败视图优先；_scope 保留退出后回去）。"""
+        return "failed" if self._result_failed else self._scope
+
     def log_scope(self):
         return self._log_scope
 
@@ -496,6 +511,20 @@ class TaskPage(QWidget):
             return EMPTY_TASK_LOG
         return EMPTY_TASK_LOG_EMPTY
 
+    def empty_copy(self):
+        """当前视图的空态文案（队列 / 历史 / 失败各有语境，不把「暂无任务」套给失败视图）。"""
+        if self._result_failed:
+            return EMPTY_FAILED_TASKS
+        if self._scope == "history":
+            return EMPTY_HISTORY_TASKS
+        return EMPTY_TASKS
+
+    def _sync_empty_copy(self):
+        try:
+            self.table_empty.setText(self.empty_copy())
+        except Exception:
+            pass
+
     # ---- 宿主装载入口 ----
     def set_tasks(self, rows, counts=None, preserve_view=False):
         """装载任务行并尽量保持选中；选中项已不在新集合时清空选中并发 taskDeselected。
@@ -513,8 +542,9 @@ class TaskPage(QWidget):
             self.table.set_tasks(rows, scroll_to_top=not preserve_view)
         finally:
             # 空态永远按「这批 rows 是否为空」重算：表格装载即使抛错，也绝不把
-            # 「暂无任务」留在错误状态上（否则只能切页重载才消）。
+            # 旧空态留在错误状态上（否则只能切页重载才消）。文案随当前视图。
             try:
+                self._sync_empty_copy()
                 self.table_empty.set_empty(not rows)
             except Exception:
                 pass
@@ -529,24 +559,36 @@ class TaskPage(QWidget):
         self._sync_bulk_button()
 
     def set_counts(self, counts):
-        """刷新分段文案与统计 micro（队列 N / 历史 N / 失败 N / 统计行）。"""
+        """刷新统一视图分段文案（队列 N / 历史 N / 失败 N）与统计 micro。
+
+        失败数 > 0 时「失败」项标 danger 语气（红字提示有失败待处理）；为 0 回到中性。
+        统计 micro 只列队列内部细分（进行中 / 排队 / 待密码），不再重复「失败」。
+        """
         c = counts if isinstance(counts, dict) else {}
         self._counts = dict(c)
-        self.seg_scope.set_label("queue", "队列 %d" % int(c.get("queue", 0) or 0))
-        self.seg_scope.set_label("history", "历史 %d" % int(c.get("history", 0) or 0))
-        self.seg_result.set_label("failed", "失败 %d" % int(c.get("failed", 0) or 0))
+        nq = int(c.get("queue", 0) or 0)
+        nh = int(c.get("history", 0) or 0)
+        nf = int(c.get("failed", 0) or 0)
+        self.seg_view.set_label("queue", "队列 %d" % nq)
+        self.seg_view.set_label("history", "历史 %d" % nh)
+        self.seg_view.set_label("failed", "失败 %d" % nf)
+        self.seg_view.set_tone("failed", "danger" if nf > 0 else "")
         parts = []
         for key, word in (("extracting", "进行中"), ("queued", "排队"),
-                          ("need_password", "待密码"), ("failed", "失败")):
+                          ("need_password", "待密码")):
             n = int(c.get(key, 0) or 0)
             if n:
                 parts.append("%d %s" % (n, word))
         self.stats_label.setText(" · ".join(parts))
 
     def set_result_filter(self, failed):
-        """程序化同步失败过滤（不发信号，避免与宿主状态互相回环）。"""
+        """程序化同步失败过滤（不发信号，避免与宿主状态互相回环）。
+
+        统一分段的高亮落到「失败」项；清除时回到保留的队列/历史范围项。
+        """
         self._result_failed = bool(failed)
-        self.seg_result.set_current("failed" if failed else "all")
+        self.seg_view.set_current("failed" if self._result_failed else self._scope)
+        self._sync_empty_copy()
 
     def set_log_scope(self, scope):
         self._log_scope = "all" if str(scope) == "all" else "task"
@@ -581,7 +623,7 @@ class TaskPage(QWidget):
     def _set_task_buttons(self, enabled):
         """选中态联动：三个操作按钮**未选中时隐藏**（不是变灰占位），选中才显示且可用。
 
-        「全部」视图（未选任何队列）下方本就没有可作用的对象，留三个点不动的灰按钮
+        未选中任何任务时下方本就没有可作用的对象，留三个点不动的灰按钮
         只会误导；隐藏后头部行右侧自然收拢。菜单里的同义项（打开输出目录 / 重试）
         保持「禁用但不隐藏」——下拉菜单里留位比凭空消失更稳定（菜单项顺序不变）。"""
         on = bool(enabled)
@@ -608,13 +650,35 @@ class TaskPage(QWidget):
             return False
 
     # ---- 内部 ----
-    def _on_scope(self, data):
-        self._scope = "history" if str(data) == "history" else "queue"
-        self.scopeChanged.emit(self._scope)
+    def _on_view(self, data):
+        """统一视图分段点击（队列 / 历史 / 失败）：三个视图互斥，不会同时高亮两项。
 
-    def _on_result(self, data):
-        self._result_failed = (str(data) == "failed")
-        self.resultFilterChanged.emit(self._result_failed)
+        - 点「失败」：进入失败视图（保留 _scope 以便退出时回到原范围），发
+          resultFilterChanged(True)；
+        - 点「队列/历史」：切换/保留范围并清掉失败过滤。若原先在失败视图，先发
+          scopeChanged（若范围也变了）再发 resultFilterChanged(False)；宿主对前者
+          在失败过滤未清时跳过刷新，由后者统一刷新一次。
+        - 重复点当前项不发信号（不白刷）。
+        """
+        data = str(data)
+        if data == "failed":
+            if not self._result_failed:
+                self._result_failed = True
+                self._sync_empty_copy()
+                self.resultFilterChanged.emit(True)
+            return
+        new_scope = "history" if data == "history" else "queue"
+        changed_scope = (new_scope != self._scope)
+        was_failed = self._result_failed
+        self._scope = new_scope
+        self._result_failed = False
+        if changed_scope or was_failed:
+            self.seg_view.set_current(new_scope)   # 幂等；确保分段高亮落在范围项
+            self._sync_empty_copy()
+        if changed_scope:
+            self.scopeChanged.emit(new_scope)
+        if was_failed:
+            self.resultFilterChanged.emit(False)
 
     def _clear_task_selection(self):
         """取消选中：清空队列表的选中 / 当前项，再收起「当前任务」态。

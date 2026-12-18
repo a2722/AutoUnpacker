@@ -525,6 +525,7 @@ class SegControl(QWidget):
             btn = QPushButton(str(label), self.box)
             btn.setObjectName("segItem")
             btn.setProperty("active", False)
+            btn.setProperty("tone", "")
             btn.setCursor(Qt.PointingHandCursor)
             btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             btn.clicked.connect(lambda _=False, d=data: self._select(d, True))
@@ -549,6 +550,19 @@ class SegControl(QWidget):
         for d, btn in self._buttons:
             if d == str(data):
                 btn.setText(str(label))
+                return
+
+    def set_tone(self, data, tone):
+        """运行期刷某项语气（如失败项 tone="danger"；空串 = 中性）。
+
+        改动态属性后必须 repolish，QSS 的 `#segItem[tone="danger"]` 才会生效。
+        """
+        want = str(tone or "")
+        for d, btn in self._buttons:
+            if d == str(data):
+                if str(btn.property("tone") or "") != want:
+                    btn.setProperty("tone", want)
+                    repolish(btn)
                 return
 
     def set_current(self, data):

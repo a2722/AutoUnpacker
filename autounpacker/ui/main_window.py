@@ -620,7 +620,7 @@ class MainWindow(QMainWindow):
         self.task_page.actionTriggered.connect(self._on_task_action)
         self.task_page.bulkIgnoreRequested.connect(self._ignore_tasks)
         self.task_page.copyRequested.connect(self._copy_task_log)
-        self.task_page.scopeChanged.connect(lambda _s: self._refresh_tasks())
+        self.task_page.scopeChanged.connect(self._on_task_scope_changed)
         self.task_page.resultFilterChanged.connect(self._set_failed_filter)
         self.task_page.logScopeChanged.connect(lambda _s: self._refill_task_log())
         self.task_page.refreshRequested.connect(self._refresh_all)
@@ -2252,8 +2252,15 @@ class MainWindow(QMainWindow):
         self._refresh_all()
 
     # ---------- 失败过滤（唯一状态，双向同步） ----------
+    def _on_task_scope_changed(self, _scope=None):
+        """任务页切到队列/历史：失败过滤仍开着时不在这里刷（清失败会紧接着发
+        resultFilterChanged(False)，由 _set_failed_filter 按新范围统一刷一次）。"""
+        if self._failed_filter:
+            return
+        self._refresh_tasks()
+
     def _set_failed_filter(self, failed):
-        """任务页「失败」分段与底栏「N 个失败」共用的唯一翻转点。"""
+        """任务页「失败」视图与底栏「N 个失败」共用的唯一翻转点。"""
         self._failed_filter = bool(failed)
         try:
             self.task_page.set_result_filter(self._failed_filter)
@@ -2520,7 +2527,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            for seg in (self.task_page.seg_scope, self.task_page.seg_result,
+            for seg in (self.task_page.seg_view,
                         self.task_page.seg_logscope, self.log_page.seg_level):
                 seg.set_current(seg.current())
         except Exception:

@@ -742,6 +742,12 @@ QPushButton#segItem:hover { background: $btn_hover; }
 QPushButton#segItem[active="true"] {
     background: $item_sel_bg; color: $item_sel_fg; font-weight: 600;
 }
+/* 语气：失败视图项（有失败数时由 SegControl.set_tone 标 danger；选中也用 danger 底） */
+QPushButton#segItem[tone="danger"] { color: $danger_fg; }
+QPushButton#segItem[tone="danger"]:hover { background: $danger_hover; }
+QPushButton#segItem[tone="danger"][active="true"] {
+    background: $danger_bg; color: $danger_fg; font-weight: 600;
+}
 
 /* ---- 运行日志页：按路径筛选 chip（点击切换选中；与目录胶囊故意不同） ---- */
 QFrame#logChip { background: transparent; border: 1px solid $card_border; border-radius: 999px; }

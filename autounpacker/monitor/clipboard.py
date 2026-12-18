@@ -364,6 +364,12 @@ class QRMonitor(threading.Thread):
         self.clipboard_worker_path = paths.WORKERS_DIR / "clipboard_worker.py"  # 剪贴板写入子进程脚本
         # 最近捕获的非图片剪贴板内容（如用户复制二维码前复制的提取码）
         self._recent_texts = deque(maxlen=20)
+        # 连续复制「码 ↔ 链接」配对（真机 2026-12-18 19:00）：当前工作项对应的
+        # 「链接被复制那一刻」时间戳（worker 置 → _dispatch_baidu_share 取），
+        # 以及已经配给某条链接的码时间戳（一个码只用一次）。
+        self._cur_link_ts = None
+        self._share_link_ts = {}
+        self._used_code_ts = set()
         # 工作队列：轮询线程只负责「检测 + 入队」，工作线程串行执行阻塞 I/O。
         # maxsize=8 用于限制内存；满队列由 _enqueue 淘汰最旧一项处理，绝不阻塞/抛异常。
         self.task_q = queue.Queue(maxsize=8)
@@ -544,8 +550,12 @@ class QRMonitor(threading.Thread):
             try:
                 kind = item[0]
                 if kind == "text":
+                    # 该文本被复制那一刻的时间戳（连续复制码↔链接的配对锚点）
+                    self._cur_link_ts = self._text_copy_ts(item[1])
                     self._maybe_process_url(item[1])
                 elif kind == "image":
+                    # 剪贴板图片的复制时刻（_process 入队时带上；旧 2 元组无 ts）
+                    self._cur_link_ts = (item[2] if len(item) > 2 else None)
                     texts = self._decode_qr(item[1])
                     self._handle_decoded_texts(texts)
                 elif kind == "grant":
@@ -562,6 +572,7 @@ class QRMonitor(threading.Thread):
             except Exception as e:
                 self.hub.log(f"剪贴板监控出错: {e}")
             finally:
+                self._cur_link_ts = None
                 # 分享输入在途计数：处理完（含分享记录写入）才归还；clipcopy 等
                 # 不可能产出 share_link 的项不计，见 _share_input_counted。
                 if self._share_input_counted(item):
@@ -824,6 +835,55 @@ class QRMonitor(threading.Thread):
         with self._hist_lock:
             return list(self._recent_texts)
 
+    def _text_copy_ts(self, text):
+        """该文本被复制/捕获那一刻的时间戳（_recent_texts 里最近一条同文）；找不到 None。
+
+        连续复制「码 ↔ 链接」配对的锚点：取链接（或图床 URL）在剪贴板里被捕获的
+        时刻，而不是 QR 解码/抓分享页完成（可能晚几十秒）的时刻。"""
+        try:
+            sample = str(text or "")[:200]
+            if not sample:
+                return None
+            for ent in reversed(self._history()):
+                try:
+                    ts, t = ent[0], ent[1]
+                except Exception:
+                    continue
+                if t == sample:
+                    return float(ts)
+        except Exception:
+            pass
+        return None
+
+    def _ordered_code_for_link(self, link_ts):
+        """按复制顺序给 link_ts 这条链接配提取码（一个码只用一次）。失败返回 None。"""
+        try:
+            from .. import baidu_task as _bt
+            used = getattr(self, "_used_code_ts", None)
+            if not isinstance(used, set):
+                used = set()
+                self._used_code_ts = used
+            now = time.time()
+            try:
+                ttl = float(getattr(_bt, "CODE_CANDIDATE_TTL", 120.0))
+            except Exception:
+                ttl = 120.0
+            for u in list(used):
+                try:
+                    if (now - float(u)) > ttl or float(u) > now + 1.0:
+                        used.discard(u)
+                except Exception:
+                    used.discard(u)
+            fn = getattr(_bt, "fresh_code_for_link", None)
+            if not callable(fn):
+                return None
+            code, cts = fn(self._history(), link_ts, used_ts=used, now=now)
+            if code and cts is not None:
+                used.add(float(cts))
+            return code
+        except Exception:
+            return None
+
     @staticmethod
     def _image_md5(image):
         """按 _process 同款方式（PNG 编码后 md5）算图片指纹；异常向上抛。
@@ -857,14 +917,14 @@ class QRMonitor(threading.Thread):
         if image is None or not hasattr(image, "save"):
             return
         if not track:
-            # 拖入图片：显式意图，直接入队，绝不触碰剪贴板去重键
-            self._enqueue(("image", image))
+            # 拖入图片：显式意图，直接入队，绝不触碰剪贴板去重键（带时间戳供配对）
+            self._enqueue(("image", image, time.time()))
             return
         h = self._image_md5(image)
         if h == self.last_hash:
             return
         self.last_hash = h
-        self._enqueue(("image", image))
+        self._enqueue(("image", image, time.time()))
 
     def feed_image_file(self, path, force=False):
         """把磁盘上的图片文件按「剪贴板图片」同款链路送入二维码识别（公共接口）。
@@ -1360,6 +1420,19 @@ class QRMonitor(threading.Thread):
             url = self._extract_url(raw) or raw
             if not _bt.parse_share_url(url):
                 return False
+            # 把「链接被复制那一刻」的时间戳随 raw 交给分享 worker（_handle_baidu_share
+            # 用 pop(raw) 取）——保持函数签名不变（既有替身是单参 lambda）。
+            try:
+                _lts = getattr(self, "_cur_link_ts", None)
+                if _lts is not None:
+                    _m = getattr(self, "_share_link_ts", None)
+                    if not isinstance(_m, dict):
+                        _m = {}
+                        self._share_link_ts = _m
+                    if raw not in _m:
+                        _m[raw] = float(_lts)   # 同一链接重复派发：保留首次复制时刻
+            except Exception:
+                pass
             key = url
             with self._share_lock:
                 if key in self._share_pending:
@@ -1431,6 +1504,13 @@ class QRMonitor(threading.Thread):
                     exclude_surl=p_share.get("surl"))
             except Exception:
                 prev_share_ts = 0.0
+            link_ts = None
+            try:
+                _lm = getattr(self, "_share_link_ts", None)
+                if isinstance(_lm, dict):
+                    link_ts = _lm.pop(raw, None)
+            except Exception:
+                link_ts = None
             html = ""
             try:
                 # for_share=True：分享抓页不受网址信任名单约束（见 _fetch_url /
@@ -1492,19 +1572,27 @@ class QRMonitor(threading.Thread):
                 else:
                     code = None
                     try:
-                        try:
-                            # 收紧：只认「晚于上一条分享记录」的码（since_ts）。
-                            code, _ = _bt.fresh_code_from_history(
-                                self._history(), since_ts=prev_share_ts)
-                        except TypeError:
-                            # 兼容只接受旧签名 (history[, ttl, now]) 的替身：
-                            # 退回旧调用，语义不变（since_ts 是可选增强）。
-                            code, _ = _bt.fresh_code_from_history(self._history())
+                        if link_ts is not None:
+                            # 有「链接被复制那一刻」的锚点：按复制顺序配对（码↔链接
+                            # 交替复制都能各归各位、一个码只用一次；见
+                            # manifest.fresh_code_for_link）。不用「记录时刻」下界
+                            # ——抓页/解码慢几十秒时那会把正确的码排除掉。
+                            code = self._ordered_code_for_link(link_ts)
+                        else:
+                            try:
+                                # 无锚点（拖入/直接调用/旧路径）：沿用旧口径
+                                # 「晚于上一条分享记录」的码（since_ts）。
+                                code, _ = _bt.fresh_code_from_history(
+                                    self._history(), since_ts=prev_share_ts)
+                            except TypeError:
+                                # 兼容只接受旧签名 (history[, ttl, now]) 的替身：
+                                # 退回旧调用，语义不变（since_ts 是可选增强）。
+                                code, _ = _bt.fresh_code_from_history(self._history())
                     except Exception:
                         code = None
                     if code:
                         rec["pwd"] = code
-                        code_source = "recent"
+                        code_source = "paired" if link_ts is not None else "recent"
                         self.hub.log(f"分享缺提取码：已按最近复制的文本补上 -> {code}")
                     else:
                         self.hub.log("分享缺提取码：未找到可用候选，按无码尝试")

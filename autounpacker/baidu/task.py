@@ -71,6 +71,7 @@ from .manifest import (  # noqa: F401
     # 刻意**不**转发无时效的候选历史接口：捕获路径必须严格按时效，
     # 拿陈年旧码去 verify 只会白烧唯一一次、且间隔受限的配额。
     fresh_code_from_history,
+    fresh_code_for_link,
     CODE_CANDIDATE_TTL,
 )
 from .share import invoke_download  # noqa: F401

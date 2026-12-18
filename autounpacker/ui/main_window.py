@@ -4048,7 +4048,8 @@ class MainWindow(QMainWindow):
                 rec.get("share_uk"), rec.get("pwd"), rec.get("code_source"))
             _rec_src = "" if rec.get("code_source") is None else str(rec.get("code_source"))
             _rec_authoritative = (bool((rec.get("pwd") or "").strip())
-                                  and _rec_src in ("url", "text", "window", ""))
+                                  and _rec_src in ("url", "text", "window",
+                                                   "paired", ""))
             # 回写守卫：权威记录码绝不被「recent」猜测覆盖（这正是旧猜测码污染记录
             # 的来源之一）；仅当新值不是猜测、或记录本无权威码时才回写。
             if (_code and _code != (rec.get("pwd") or "").strip()
@@ -4056,7 +4057,8 @@ class MainWindow(QMainWindow):
                 rec["pwd"] = _code
                 rec["code_source"] = _src
                 _srcname = {"window": "小窗中填写", "recent": "最近捕获",
-                            "url": "链接自带", "text": "文本内嵌"}.get(
+                            "url": "链接自带", "text": "文本内嵌",
+                            "paired": "顺序配对"}.get(
                                 _src, _src or "未知来源")
                 self._append_log(
                     f"分享缺提取码：已按{_srcname}的提取码补上 -> {_code}"

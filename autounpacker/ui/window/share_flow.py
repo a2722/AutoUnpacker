@@ -387,7 +387,10 @@ def _effective_share_code(win, surl, share_uk, rec_pwd, code_source):
     src = "" if code_source is None else str(code_source)
     # `window`：用户在小窗亲手填的码（写回记录时的来源标记），与 url/text 同为
     # 权威来源——小窗关闭后也不该被更新的剪贴板候选覆盖。
-    if pwd and src in ("url", "text", "window", ""):
+    # `paired` = 2026-12-18 新增：按复制顺序配对（manifest.fresh_code_for_link）
+    # 得到的码，虽也是猜测但已与具体链接绑定且「一个码只用一次」→ 视为权威，
+    # 不再被「since_ts=上一条记录时刻」式的重查覆盖/丢弃。
+    if pwd and src in ("url", "text", "window", "paired", ""):
         return (pwd, src)
     # 记录码为空或来源是猜测 → 重新取 120s 内最新的码，并收紧到「晚于上一条
     # 分享记录」：早于它的码属于更早的分享，套到当前链接上就是 errno=-9。

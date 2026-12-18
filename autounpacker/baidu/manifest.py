@@ -390,6 +390,80 @@ def fresh_code_from_history(history, ttl=CODE_CANDIDATE_TTL, now=None, since_ts=
     return (None, "")
 
 
+def fresh_code_for_link(history, link_ts, used_ts=None, ttl=CODE_CANDIDATE_TTL,
+                        now=None):
+    """按「复制顺序配对」为某条链接挑提取码（连续交替复制场景）。
+
+    真机 2026-12-18 19:00：用户连续复制 `tqnq` → 图床链接1 → `2ptq` → 图床链接2
+    （间隔很短）。抓图床/解码/抓分享页耗时几十秒，跑到 `_handle_baidu_share` 时
+    按「最近复制的文本」取码，给链接1 套上了后面才复制的 `2ptq`（errno=-9）；
+    链接2 又因 since_ts=上一条**记录**时刻把更早复制的 `2ptq` 排除 → 无码可补。
+    这里改用**链接被复制那一刻 link_ts** 作锚点，并保证「一个码只用一次」
+    （used_ts）：
+      - 先复制码再链接（主流习惯）：取 link_ts 之前（含）最近一条未用过的码；
+      - 否则先链接再复制码：取 link_ts 之后最早一条未用过的码；
+      - 都没有 → (None, None)。
+    `code → link → code → link` 与 `link → code → link → code` 都能各归各位；
+    处理/记录延后多久都不影响（只看复制时刻与先后）。
+
+    history 形如 [(ts, text), ...]（无时间戳/畸形条目忽略）；used_ts 是已分配出去
+    的码时间戳集合；ttl 同 CODE_CANDIDATE_TTL。返回 (code, ts) 或 (None, None)。
+    绝不抛异常。
+    """
+    try:
+        if now is None:
+            now = time.time()
+        try:
+            lts = float(link_ts)
+        except Exception:
+            return (None, None)
+        used = set()
+        try:
+            for u in (used_ts or ()):
+                try:
+                    used.add(float(u))
+                except Exception:
+                    continue
+        except Exception:
+            used = set()
+        try:
+            ttl_f = float(ttl)
+        except Exception:
+            ttl_f = CODE_CANDIDATE_TTL
+        before = None      # (ts, text)：link_ts 之前（含）最近一条候选
+        after = None       # (ts, text)：link_ts 之后最早一条候选
+        for ent in (history or []):
+            if isinstance(ent, str):
+                continue
+            try:
+                text = ent[1]
+            except Exception:
+                continue
+            try:
+                ts = float(ent[0])
+            except Exception:
+                continue
+            if not looks_like_share_code(text):
+                continue
+            age = now - ts
+            if age < 0 or age > ttl_f:
+                continue
+            if ts in used:
+                continue
+            if ts <= lts:
+                if before is None or ts > before[0]:
+                    before = (ts, str(text).strip())
+            else:
+                if after is None or ts < after[0]:
+                    after = (ts, str(text).strip())
+        pick = before if before is not None else after
+        if pick is None:
+            return (None, None)
+        return (pick[1], pick[0])
+    except Exception:
+        return (None, None)
+
+
 def extract_share_ids_from_html(html):
     """从公开分享页 HTML 取 share_uk / shareid（**无需登录**）。
 

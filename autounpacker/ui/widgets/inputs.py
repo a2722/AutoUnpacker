@@ -8,7 +8,8 @@ import ctypes
 from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
                              QPushButton, QCheckBox, QFileDialog, QFrame,
                              QComboBox, QWidget, QSizePolicy)
-from PyQt5.QtCore import (Qt, QTimer, QRectF, QEvent, QSize, pyqtSignal,
+from PyQt5.QtCore import (Qt, QTimer, QRectF, QRect, QEvent, QSize,
+                          QPropertyAnimation, QEasingCurve, pyqtSignal,
                           QAbstractNativeEventFilter)
 from PyQt5.QtGui import (QIcon, QPixmap, QPainter, QColor, QBrush, QPen,
                          QConicalGradient, QPainterPath, QPalette)
@@ -499,14 +500,23 @@ class RainbowLayoutButton(LayoutButton, RainbowBorderButton):
 
 
 class SegControl(QWidget):
-    """分段控件（队列 N | 历史 N）：互斥，点击发 currentChanged(data)。"""
+    """分段控件（队列 N | 历史 N）：互斥，点击发 currentChanged(data)。
+
+    选中底块由独立 `segIndicator` 子控件绘制，切换时用 QPropertyAnimation 从原项
+    几何滑到新项（约 190ms OutCubic）；同一时刻只亮一项。动画只在切换瞬间运行，
+    停稳后无任何定时器/循环动画（待机零动画，不抢注意力）。
+    QSS：`segItem[active]` 只管文字色/字重，`segIndicator` 画蓝底（danger 语气红底）。
+    """
 
     currentChanged = pyqtSignal(str)
+    ANIM_MS = 190
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._buttons = []
         self._current = None
+        self._indicator_placed = False
+        self._anim_running = False
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -516,10 +526,34 @@ class SegControl(QWidget):
         self._lay.setContentsMargins(0, 0, 0, 0)
         self._lay.setSpacing(0)
         root.addWidget(self.box)
+        # 选中底块：独立子控件（在按钮下层），动画只移动它的几何
+        self._indicator = QWidget(self.box)
+        self._indicator.setObjectName("segIndicator")
+        self._indicator.setAttribute(Qt.WA_StyledBackground, True)
+        self._indicator.setProperty("tone", "")
+        self._indicator.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._indicator.hide()
+        self._anim = QPropertyAnimation(self._indicator, b"geometry", self)
+        self._anim.setDuration(self.ANIM_MS)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.finished.connect(self._on_anim_finished)
+        self.box.installEventFilter(self)
 
     def set_items(self, items):
+        try:
+            self._anim.stop()
+        except Exception:
+            pass
+        self._anim_running = False
+        for _d, old in self._buttons:
+            try:
+                old.removeEventFilter(self)
+            except Exception:
+                pass
         _clear_layout(self._lay)
         self._buttons = []
+        self._indicator_placed = False
+        self._indicator.hide()
         for pair in items or []:
             label, data = pair[0], str(pair[1])
             btn = QPushButton(str(label), self.box)
@@ -529,21 +563,178 @@ class SegControl(QWidget):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             btn.clicked.connect(lambda _=False, d=data: self._select(d, True))
+            btn.installEventFilter(self)
             self._lay.addWidget(btn)
             self._buttons.append((data, btn))
         self._current = self._buttons[0][0] if self._buttons else None
-        self._refresh()
+        try:
+            self._lay.activate()
+        except Exception:
+            pass
+        self._indicator.lower()
+        self._refresh(animate=False)
 
     def _select(self, data, emit):
+        changed = (data != self._current)
         self._current = data
-        self._refresh()
+        self._refresh(animate=changed)
         if emit:
             self.currentChanged.emit(data)
 
-    def _refresh(self):
+    def _refresh(self, animate=True):
+        cur_btn = None
+        cur_tone = ""
         for data, btn in self._buttons:
-            btn.setProperty("active", data == self._current)
+            active = (data == self._current)
+            btn.setProperty("active", active)
             repolish(btn)
+            if active:
+                cur_btn = btn
+                cur_tone = str(btn.property("tone") or "")
+        self._apply_indicator_tone(cur_tone)
+        self._place_indicator(cur_btn, animate=bool(animate))
+
+    def _apply_indicator_tone(self, tone):
+        want = str(tone or "")
+        try:
+            if str(self._indicator.property("tone") or "") != want:
+                self._indicator.setProperty("tone", want)
+            repolish(self._indicator)     # 主题切换后也随 set_current/refresh 重算 QSS
+        except Exception:
+            pass
+
+    def _target_btn(self):
+        for data, btn in self._buttons:
+            if data == self._current:
+                return btn
+        return None
+
+    def _indicator_rect_for(self, btn):
+        try:
+            r = btn.geometry()
+        except Exception:
+            return QRect()
+        if r.width() <= 2 or r.height() <= 2:
+            return QRect()
+        # 按钮几何本身已在 segBox 边框内（QFrame frameWidth 1），指示块直接贴合按钮
+        return r
+
+    def _place_indicator(self, btn, animate=True):
+        """把指示块放到 btn 处：animate=True 且已就位/可见时滑过去，否则直接对齐。"""
+        try:
+            if btn is None:
+                self._indicator.hide()
+                self._indicator_placed = False
+                return
+            target = self._indicator_rect_for(btn)
+            if target.isNull() or not target.isValid():
+                return                       # 布局还没算好：等按钮 Move/Resize 事件再对齐
+            existing = self._indicator.geometry()
+            can_animate = (animate and self._indicator_placed and self.isVisible()
+                           and btn.isVisible() and existing.width() > 2
+                           and existing.height() > 2)
+            if not can_animate:
+                try:
+                    self._anim.stop()
+                except Exception:
+                    pass
+                self._anim_running = False
+                self._indicator.setGeometry(target)
+                self._indicator_placed = True
+                self._indicator.raise_()
+                self._indicator.lower()
+                self._indicator.show()
+                return
+            if existing == target:
+                self._indicator.show()
+                return
+            try:
+                self._anim.stop()
+            except Exception:
+                pass
+            self._anim.setStartValue(self._indicator.geometry())
+            self._anim.setEndValue(target)
+            self._indicator_placed = True
+            self._indicator.raise_()
+            self._indicator.lower()
+            self._indicator.show()
+            self._anim_running = True
+            self._anim.start()
+        except Exception:
+            try:
+                self._anim_running = False
+                if btn is not None:
+                    r = self._indicator_rect_for(btn)
+                    if r.isValid() and not r.isNull():
+                        self._indicator.setGeometry(r)
+                        self._indicator_placed = True
+                        self._indicator.show()
+            except Exception:
+                pass
+
+    def _snap_indicator(self):
+        """布局尺寸/位置变化时直接对齐（不动画）；动画中则停止并落位。"""
+        try:
+            if self._anim_running:
+                self._anim.stop()
+                self._anim_running = False
+        except Exception:
+            pass
+        btn = self._target_btn()
+        if btn is None:
+            return
+        r = self._indicator_rect_for(btn)
+        if r.isNull() or not r.isValid():
+            return
+        try:
+            self._indicator.setGeometry(r)
+            self._indicator_placed = True
+            self._indicator.raise_()
+            self._indicator.lower()
+            self._indicator.show()
+        except Exception:
+            pass
+
+    def _on_anim_finished(self):
+        self._anim_running = False
+        try:
+            btn = self._target_btn()
+            if btn is not None:
+                r = self._indicator_rect_for(btn)
+                if not r.isNull() and r.isValid():
+                    self._indicator.setGeometry(r)
+        except Exception:
+            pass
+
+    def is_animating(self):
+        try:
+            return bool(self._anim.state() == QPropertyAnimation.Running)
+        except Exception:
+            return False
+
+    def eventFilter(self, obj, event):
+        try:
+            et = event.type()
+            if et in (QEvent.Move, QEvent.Resize, QEvent.Show):
+                if obj is self.box:
+                    # 外框尺寸变了：等按钮自己的 Move/Resize 落定后会对齐；
+                    # 这里也给一次兜底直接对齐（不动画）。
+                    if self._indicator_placed and not self._anim_running:
+                        self._snap_indicator()
+                elif any(obj is b for _d, b in self._buttons):
+                    # 按钮位置/宽度变了（首次布局 / 计数文案变化 / 窗口缩放）：
+                    # 直接对齐当前项，不做滑动动画。
+                    self._snap_indicator()
+        except Exception:
+            pass
+        return False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        try:
+            self._snap_indicator()
+        except Exception:
+            pass
 
     def set_label(self, data, label):
         """运行期刷新计数文案（如「失败 2」）。"""
@@ -555,7 +746,8 @@ class SegControl(QWidget):
     def set_tone(self, data, tone):
         """运行期刷某项语气（如失败项 tone="danger"；空串 = 中性）。
 
-        改动态属性后必须 repolish，QSS 的 `#segItem[tone="danger"]` 才会生效。
+        改动态属性后必须 repolish，QSS 的 `#segItem[tone="danger"]` /
+        `#segIndicator[tone="danger"]` 才会生效。
         """
         want = str(tone or "")
         for d, btn in self._buttons:
@@ -563,6 +755,8 @@ class SegControl(QWidget):
                 if str(btn.property("tone") or "") != want:
                     btn.setProperty("tone", want)
                     repolish(btn)
+                if d == self._current:
+                    self._apply_indicator_tone(want)
                 return
 
     def set_current(self, data):

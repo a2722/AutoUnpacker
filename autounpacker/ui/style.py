@@ -732,22 +732,22 @@ QPushButton#navTab QLabel#navBadge {
     border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600;
 }
 
-/* ---- 分段控件（队列/历史、全部/失败 …） ---- */
 QFrame#segBox { background: $ctl_bg; border: 1px solid $ctl_border; border-radius: $radius_ctl; }
 QPushButton#segItem {
     background: transparent; border: none; border-radius: 0;
     padding: 4px 11px; color: $section_fg; font-size: 12px;
 }
-QPushButton#segItem:hover { background: $btn_hover; }
-QPushButton#segItem[active="true"] {
-    background: $item_sel_bg; color: $item_sel_fg; font-weight: 600;
-}
-/* 语气：失败视图项（有失败数时由 SegControl.set_tone 标 danger；选中也用 danger 底） */
+QPushButton#segItem[active="false"]:hover { background: $btn_hover; }
+QPushButton#segItem[active="true"] { color: $item_sel_fg; font-weight: 600; }
+/* 滑动选中底块：由 SegControl 的 QPropertyAnimation 移动（切换时 190ms 滑过去，
+   停稳零动画）。蓝底常色，danger 语气（失败项）红底。 */
+QWidget#segIndicator { background: $item_sel_bg; border-radius: 2px; }
+/* 语气：失败视图项（有失败数时由 SegControl.set_tone 标 danger） */
 QPushButton#segItem[tone="danger"] { color: $danger_fg; }
-QPushButton#segItem[tone="danger"]:hover { background: $danger_hover; }
 QPushButton#segItem[tone="danger"][active="true"] {
-    background: $danger_bg; color: $danger_fg; font-weight: 600;
+    color: $danger_fg; font-weight: 600;
 }
+QWidget#segIndicator[tone="danger"] { background: $danger_bg; }
 
 /* ---- 运行日志页：按路径筛选 chip（点击切换选中；与目录胶囊故意不同） ---- */
 QFrame#logChip { background: transparent; border: 1px solid $card_border; border-radius: 999px; }

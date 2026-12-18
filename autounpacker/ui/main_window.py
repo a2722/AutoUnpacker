@@ -544,6 +544,14 @@ class MainWindow(QMainWindow):
         # 任务表缓存：任务写入路径经 _emit_tasks_changed / 生命周期定时器刷新并清脏；
         # 切回任务页只在脏时重建（没有任务变化就不重查重画）。
         self._tasks_dirty = True
+        # 加载态（转圈遮罩）协调：装载期间暂停 drain / 任务表防抖定时器，避免泵事件
+        # 让后台消息在「清空重建」中途插入；重入的重载请求合并为 pending 稍后补跑。
+        self._ui_load_depth = 0
+        self._log_reload_busy = False
+        self._log_reload_pending = False
+        self._log_reload_pending_force = False
+        self._refill_busy = False
+        self._refill_pending = False
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1547,6 +1555,12 @@ class MainWindow(QMainWindow):
         self._update_rainbow()
 
     # ---------- 工作台刷新 / 联动 ----------
+    def _ui_load_enter(self):
+        self._ui_load_depth = int(getattr(self, "_ui_load_depth", 0) or 0) + 1
+
+    def _ui_load_exit(self):
+        self._ui_load_depth = max(0, int(getattr(self, "_ui_load_depth", 0) or 0) - 1)
+
     def _task_limit(self):
         """任务查询上限：config.task_history_limit（缺省 500，钳到 1..5000）。"""
         try:
@@ -1573,30 +1587,62 @@ class MainWindow(QMainWindow):
 
         preserve_view=True：生命周期刷新（事件驱动）专用——保留用户选中与滚动位置；
         默认 False 保持既有「显式刷新 / 换范围后回到顶部」的行为。
+
+        装载慢（超过转圈遮罩的延迟）时载入期间遮罩覆盖旧行并转圈，不再定格旧表。
         """
+        tp = getattr(self, "task_page", None)
+        overlay = getattr(tp, "table_loading", None) if tp is not None else None
+        self._ui_load_enter()
         try:
-            counts = db.count_tasks() or {}
-        except Exception:
-            counts = {}
-        try:
-            rows = db.list_tasks(
-                scope=self.task_page.scope(),
-                result_filter=("failed" if self._failed_filter else None),
-                limit=self._task_limit()) or []
-        except Exception:
-            rows = []
-        try:
-            self.task_page.set_tasks(rows, counts, preserve_view=preserve_view)
-        except Exception:
-            pass
-        self._tasks_dirty = False      # 本次装载即为最新：清脏（切页不再重复重建）
-        try:
-            self.statusbar.set_failed_count(int(counts.get("failed", 0) or 0))
-        except Exception:
-            pass
+            if overlay is not None:
+                try:
+                    overlay.begin_loading()
+                except Exception:
+                    overlay = None
+            try:
+                counts = db.count_tasks() or {}
+            except Exception:
+                counts = {}
+            try:
+                rows = db.list_tasks(
+                    scope=self.task_page.scope(),
+                    result_filter=("failed" if self._failed_filter else None),
+                    limit=self._task_limit()) or []
+            except Exception:
+                rows = []
+            if overlay is not None:
+                try:
+                    overlay.pump()
+                except Exception:
+                    pass
+            try:
+                self.task_page.set_tasks(rows, counts, preserve_view=preserve_view)
+            except Exception:
+                pass
+            self._tasks_dirty = False      # 本次装载即为最新：清脏（切页不再重复重建）
+            try:
+                self.statusbar.set_failed_count(int(counts.get("failed", 0) or 0))
+            except Exception:
+                pass
+        finally:
+            if overlay is not None:
+                try:
+                    overlay.end_loading()
+                except Exception:
+                    pass
+            self._ui_load_exit()
 
     def _on_tasks_refresh_timer(self):
-        """防抖定时器到点：执行一次保留视图的任务表刷新（并清脏）。"""
+        """防抖定时器到点：执行一次保留视图的任务表刷新（并清脏）。
+
+        加载转圈期间（泵事件）不重入任务表刷新：稍后重新计时，装载结束下一拍再刷。
+        """
+        if getattr(self, "_ui_load_depth", 0) > 0:
+            try:
+                self._tasks_refresh_timer.start()
+            except Exception:
+                pass
+            return
         try:
             self._refresh_tasks(preserve_view=True)
         except Exception:
@@ -1700,6 +1746,12 @@ class MainWindow(QMainWindow):
         lp = getattr(self, "log_page", None)
         if lp is None:
             return
+        if getattr(self, "_log_reload_busy", False):
+            # 装载期间（泵事件）又来一次重载请求：合并成 pending，当前这次结束补跑
+            self._log_reload_pending = True
+            if force:
+                self._log_reload_pending_force = True
+            return
         try:
             sig = (lp.levels(), frozenset(lp.sources() or ()), lp.keyword(),
                    self._log_limit())
@@ -1723,26 +1775,56 @@ class MainWindow(QMainWindow):
                 pass
             self._log_counts_dirty = False
             return
+        # ---- 整页重建（装载慢时转圈遮罩盖住旧内容，分块泵事件让动画跑起来）----
+        self._log_reload_busy = True
+        self._log_reload_pending = False
+        self._log_reload_pending_force = False
+        self._ui_load_enter()
+        overlay = getattr(lp, "loading_overlay", None)
         try:
-            rows = db.query_logs(levels=None, sources=(lp.sources() or None),
-                                 keyword=(lp.keyword() or None),
-                                 limit=self._log_limit()) or []
-        except Exception:
-            rows = []
-        try:
-            lp.reload(rows)
-        except Exception:
-            pass
-        # 记下本次整页快照已画的 log_index 行 id：_drain 把启动期积压的同类
-        # 队列项交回来追加时据此跳过（否则同一行上屏两遍）。
-        try:
-            self._log_rendered_ids = {int(r.get("id") or 0) for r in rows
-                                      if isinstance(r, dict)}
-        except Exception:
-            self._log_rendered_ids = set()
-        self._log_cache_sig = sig
-        self._log_cache_dirty = False
-        self._log_counts_dirty = False
+            if overlay is not None:
+                try:
+                    overlay.begin_loading()
+                except Exception:
+                    overlay = None
+            try:
+                rows = db.query_logs(levels=None, sources=(lp.sources() or None),
+                                     keyword=(lp.keyword() or None),
+                                     limit=self._log_limit()) or []
+            except Exception:
+                rows = []
+            if overlay is not None:
+                try:
+                    overlay.pump()          # 查询慢已超延迟：立刻盖住旧内容开转
+                except Exception:
+                    pass
+            try:
+                lp.reload(rows)
+            except Exception:
+                pass
+            # 记下本次整页快照已画的 log_index 行 id：_drain 把启动期积压的同类
+            # 队列项交回来追加时据此跳过（否则同一行上屏两遍）。
+            try:
+                self._log_rendered_ids = {int(r.get("id") or 0) for r in rows
+                                          if isinstance(r, dict)}
+            except Exception:
+                self._log_rendered_ids = set()
+            self._log_cache_sig = sig
+            self._log_cache_dirty = False
+            self._log_counts_dirty = False
+        finally:
+            if overlay is not None:
+                try:
+                    overlay.end_loading()
+                except Exception:
+                    pass
+            self._ui_load_exit()
+            self._log_reload_busy = False
+            if getattr(self, "_log_reload_pending", False):
+                pf = bool(getattr(self, "_log_reload_pending_force", False))
+                self._log_reload_pending = False
+                self._log_reload_pending_force = False
+                QTimer.singleShot(0, lambda _pf=pf: self._reload_log_page(force=_pf))
 
     def _mark_log_dirty(self):
         """置脏：下一次切回日志页时重查一次（清空按钮等显式动作调用）。"""
@@ -1750,50 +1832,89 @@ class MainWindow(QMainWindow):
         self._log_counts_dirty = True
 
     def _refill_task_log(self):
-        """重装「该任务日志」视图：当前任务 -> db.task_logs；全部 -> 全局日志流。"""
+        """重装「该任务日志」视图：当前任务 -> db.task_logs；全部 -> 全局日志流。
+
+        装载慢时转圈遮罩盖住旧日志 + 分块泵事件让动画跑；装载期间暂停 drain，
+        避免新日志行插进「清空重建」中途被覆盖。
+        """
         tp = getattr(self, "task_page", None)
         box = getattr(self, "log_box", None)
         if tp is None or box is None:
             return
-        rows = []
+        if getattr(self, "_refill_busy", False):
+            self._refill_pending = True
+            return
+        self._refill_busy = True
+        self._refill_pending = False
+        self._ui_load_enter()
+        overlay = getattr(tp, "log_loading", None)
         try:
-            if tp.log_scope() == "all":
-                rows = list(reversed(db.query_logs(limit=self._log_limit()) or []))
-            else:
-                tid = tp.current_task_id()
-                if tid is not None:
-                    rows = db.task_logs(tid, limit=2000) or []
-        except Exception:
+            if overlay is not None:
+                try:
+                    overlay.begin_loading()
+                except Exception:
+                    overlay = None
             rows = []
-        try:
-            self.log_box_folds.reset()      # 重装视图 = 新的一份快照：折叠重新计算
-        except Exception:
-            pass
-        try:
-            box.clear()
-        except Exception:
-            pass
-        for r in rows:
             try:
-                self.log_box_folds.feed(ui_pages.task_log_line(r))
+                if tp.log_scope() == "all":
+                    rows = list(reversed(db.query_logs(limit=self._log_limit()) or []))
+                else:
+                    tid = tp.current_task_id()
+                    if tid is not None:
+                        rows = db.task_logs(tid, limit=2000) or []
+            except Exception:
+                rows = []
+            if overlay is not None:
+                try:
+                    overlay.pump()
+                except Exception:
+                    pass
+            try:
+                self.log_box_folds.reset()      # 重装视图 = 新的一份快照：折叠重新计算
             except Exception:
                 pass
-        # 有限快照收尾：未收尾的块立即按原始行吐出（尾巴绝不藏着等 10 秒超时）。
-        try:
-            self.log_box_folds.finish()
-        except Exception:
-            pass
-        # 记下本次任务视图快照已画的行 id（与日志页同一理由：drain 的积压项
-        # 不许把快照里已有的行再追加一遍）。
-        try:
-            self._task_rendered_ids = {int(r.get("id") or 0) for r in rows
-                                       if isinstance(r, dict)}
-        except Exception:
-            self._task_rendered_ids = set()
-        try:
-            tp.set_log_empty(not rows, tp.log_empty_copy())
-        except Exception:
-            pass
+            try:
+                box.clear()
+            except Exception:
+                pass
+            chunking = bool(overlay is not None and overlay.chunking_active())
+            for idx, r in enumerate(rows):
+                try:
+                    self.log_box_folds.feed(ui_pages.task_log_line(r))
+                except Exception:
+                    pass
+                if chunking and (idx + 1) % 50 == 0:
+                    try:
+                        overlay.pump()
+                    except Exception:
+                        pass
+            # 有限快照收尾：未收尾的块立即按原始行吐出（尾巴绝不藏着等 10 秒超时）。
+            try:
+                self.log_box_folds.finish()
+            except Exception:
+                pass
+            # 记下本次任务视图快照已画的行 id（与日志页同一理由：drain 的积压项
+            # 不许把快照里已有的行再追加一遍）。
+            try:
+                self._task_rendered_ids = {int(r.get("id") or 0) for r in rows
+                                           if isinstance(r, dict)}
+            except Exception:
+                self._task_rendered_ids = set()
+            try:
+                tp.set_log_empty(not rows, tp.log_empty_copy())
+            except Exception:
+                pass
+        finally:
+            if overlay is not None:
+                try:
+                    overlay.end_loading()
+                except Exception:
+                    pass
+            self._ui_load_exit()
+            self._refill_busy = False
+            if getattr(self, "_refill_pending", False):
+                self._refill_pending = False
+                QTimer.singleShot(0, self._refill_task_log)
 
     def _on_clear_logs_requested(self):
         """两个「清除日志」按钮的唯一宿主入口：先自绘确认，确认后才真正清空。
@@ -3545,6 +3666,10 @@ class MainWindow(QMainWindow):
             pass
 
     def _drain(self):
+        # 加载转圈期间（泵事件）不处理后台队列：避免新日志行插进日志视图
+        # 「清空 → 分块重建」中途被覆盖；定时器 200ms 后会自然再试。
+        if getattr(self, "_ui_load_depth", 0) > 0:
+            return
         # 二维码「预定任务」过期清理：每轮 tick（200ms）一次；无任务时 O(1) 早退。
         # 超时仍未见 share_link 事件 → 作废 + 记一行 + 一条托盘通知；**绝不**回退到
         # 缓存的旧记录（那正是「拉错链接」的根源）。等待秒数读 config 的

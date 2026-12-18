@@ -10,6 +10,7 @@
   FilterChipStrip / TaskTable + TaskModel / StatusTipTicker / NeedsAttentionCard /
   ModeCard / ModeSelector；Glyph 为 QPainter 画的线性图标（项目无图片资源）
 - ToastBubble / show_toast()：点击反馈小气泡（已复制/复制失败），不抢焦点、自动消失
+- SpinnerOverlay / pump_ui_events：装载转圈遮罩（延迟显示、结束即停、待机零动画）
 关键入口：HotkeyEdit / WatchCard / RainbowBorderButton / make_tray_icon() /
           _HotkeyFilter / repolish() / show_toast() / 上述 M2 控件类
 依赖：PyQt5、win32gui（可选）、config（快捷键常量）、style（token 取色）
@@ -73,3 +74,4 @@ from .status import (  # noqa: F401
     NeedsAttentionCard, ModeCard, ModeSelector)
 from .toast import (_ACTIVE_TOASTS, ToastBubble, show_toast,  # noqa: F401
                        show_toast_top)
+from .spinner import SpinnerOverlay, pump_ui_events  # noqa: F401

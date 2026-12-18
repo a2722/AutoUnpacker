@@ -26,7 +26,8 @@ from .. import trail as deletion_trail
 from ..hub import guess_level
 from .style import PALETTE, tokens
 from .widgets import (DEFAULT_TIPS, FilterChipStrip, Glyph,
-                      NeedsAttentionCard, SegControl, StatusTipTicker, TaskTable)
+                      NeedsAttentionCard, SegControl, SpinnerOverlay,
+                      StatusTipTicker, TaskTable)
 from .window.logview import FoldController, _VIEW_ITEMS_MAX
 
 # 级别分段 -> log_index.level 集合（success/link 归入「信息」，与原型计数口径一致）
@@ -377,6 +378,7 @@ class TaskPage(QWidget):
 
         # 任务表
         self.table = TaskTable(self)
+        self.table_loading = SpinnerOverlay(self.table, surface_token="table_bg")
         self.table.taskActivated.connect(self.taskActivated)
         self.table.taskDoubleClicked.connect(self.taskDoubleClicked)
         self.table.actionTriggered.connect(self.actionTriggered)
@@ -397,6 +399,7 @@ class TaskPage(QWidget):
             self.log_view.setReadOnly(True)
         log_lay.addWidget(self.log_view, 1)
         self.log_empty = _EmptyOverlay(self.log_view, EMPTY_TASK_LOG)
+        self.log_loading = SpinnerOverlay(self.log_view, surface_token="log_bg")
         self.log_pane.setMinimumHeight(96)   # 日志视图最小可读高度（不再含头部行）
 
         # 队列 ⇄ 日志：垂直分隔条；手柄本体即「该任务日志」头部行（整行除控件
@@ -834,6 +837,7 @@ class LogPage(QWidget):
                                        parent=self)
         main.addWidget(self.log_view, 1)
         self.log_empty = _EmptyOverlay(self.log_view, EMPTY_LOG)
+        self.loading_overlay = SpinnerOverlay(self.log_view, surface_token="log_bg")
 
         self.right_host = QWidget(self)
         self.right_host.setFixedWidth(248)
@@ -962,8 +966,17 @@ class LogPage(QWidget):
         self._records = picked
         self._fold_reset()                    # 重载即重算折叠（展开态不跨重载保留）
         self.log_view.clear()
-        for r in picked:
+        # 宿主 begin_loading() 后（页面可见）走分块：到延迟时间显示转圈遮罩并泵事件，
+        # 旧内容不再定格；直接调用 reload() 的离线测试/不可见页面走原来的同步快路径。
+        overlay = getattr(self, "loading_overlay", None)
+        chunking = bool(overlay is not None and overlay.chunking_active())
+        for idx, r in enumerate(picked):
             self._feed_line(task_log_line(r))
+            if chunking and (idx + 1) % 50 == 0:
+                try:
+                    overlay.pump()
+                except Exception:
+                    pass
         # FIX 2：这是一份有限的快照——结束时把缓冲原样吐出（旧版本日志的未收尾块
         # 立即按原始行渲染），并把实时超时兜底停掉：快照的尾巴绝不藏着不显示。
         self._fold_finish()

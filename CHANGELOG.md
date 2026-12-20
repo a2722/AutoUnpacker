@@ -5,6 +5,100 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.2.96] - 2026-12-20
+
+> 本次小版本按「改动文件数」累加：v2.2.87 + 9 个源文件
+> （`ui/main_window.py`、`ui/pages.py`、`ui/style.py`、`ui/widgets/__init__.py`、
+> `ui/widgets/inputs.py`、`ui/widgets/spinner.py`（新增）、`extraction/post.py`、
+> `monitor/watcher.py`、`extract.py`）。
+
+### 新界面 A：任务页顶栏合并为单一互斥视图（`ui/pages.py`、`ui/main_window.py`、`ui/widgets/inputs.py`）
+
+- `TaskPage` 移除「范围」「结果」两排分段，合并为一排互斥视图：
+  `队列 N | 历史 N | 失败 N`（`seg_view`）；新增 `view()`、`empty_copy()`、
+  `EMPTY_HISTORY_TASKS` / `EMPTY_FAILED_TASKS`。
+- `SegControl` 增加 `set_tone`：失败数 > 0 时整块标 danger 红；`main_window`
+  新增 `_on_task_scope_changed`，失败过滤开启时切换视图不重复刷新。
+- 同步更新 `test_pages_m3.py`、`test_round2_tasktable_sig.py`；新增
+  `test_task_view_merge.py`（43 项）。
+
+### 新界面 B：分段控件滑动动画 + 加载转圈遮罩（`ui/widgets/inputs.py`、`ui/widgets/spinner.py`、`ui/style.py`、`ui/pages.py`、`ui/main_window.py`）
+
+- `SegControl` 选中底块改为独立 `segIndicator`（`WA_StyledBackground`、鼠标穿透、
+  位于按钮下层），用 `QPropertyAnimation(..., b"geometry")` 190ms `OutCubic` 滑动；
+  布局/缩放/首次显示静默对齐；重复当前项不启动动画；待机零动画。
+- 新增 `ui/widgets/spinner.py`：`SpinnerOverlay`（延迟 80ms 显示、16ms 转圈、
+  不透明表面底避免内容透底、`pump()` 约 14ms 节流、不可见宿主不启用）与
+  `pump_ui_events()`（`ExcludeUserInputEvents`）。
+- 任务表/任务日志/日志页加载时显示遮罩；`main_window` 新增 `_ui_load_depth`、
+  日志重载与任务日志回填的 busy/pending 合并；分块回填每 50 行泵事件；加载期间
+  暂停 `_drain` 与任务刷新定时器；`LogPage.reload` 在遮罩分块启用时每 50 行泵事件。
+- 新增 `test_seg_animation_spinner.py`（41 项）。
+
+### 修复 C：提升目标与包内顶层同名时的第二类冗余嵌套（`extraction/post.py`）
+
+- 真机 2026-12-18：源 `X\X.7z.001`（下载目录与包内顶层都叫 `X`），默认中间输出
+  `X\X.7z`，提升目标 `promote_to = X`；普通提升把包内顶层搬到 `X\X`。上一版
+  `_collapse_same_name_nesting` 只覆盖 `same_place`（`dest == output_dir`），这类
+  `dest != output_dir` 没被消掉。
+- 修法：`delete_src=True` 正常回收源文件/分卷、清掉空中间输出目录之后，若提升
+  出来的目录是 `promote_to` 的直接子目录、名称与 `promote_to` 完全同名（不分
+  大小写），且 `promote_to` 顶层只剩这一个文件夹 → 调同一套
+  `_collapse_same_name_nesting(promote_to)` 把内容搬回 `promote_to` 顶层，
+  `promoted` 指回 `promote_to`，备注追加「（已消除同名多余嵌套 N 层）」；多层
+  同名一并消。`promote_to` 里还有其它文件 / 源文件回收失败 / 不同名 / 冲突改名
+  `name(N)` / `delete_src=False` 一律不动。
+- 新增 `test_promote_parent_same_name.py`（15 项）。
+
+### 修复 D：跨目录分卷归拢搬走等待任务锚点后原任务误判失败 + 合体分卷无人续解（`monitor/watcher.py`）
+
+- 真机 2026-12-20（任务 #1931/#1932）：两个伪装 mp4 各装一半跨卷 zip，分别解出
+  `A_out\X.zip`（末卷）与 `B_out\X.z01`（首卷）。A 先进入等待（`_split_pending`
+  锚点 `A_out\X.zip`）；B 解出首卷后追溯处理，在 `_volume_ready` 里把
+  `A_out\X.zip` 归拢到 `B_out\`，合体分卷齐了，但旧实现三处叠加导致永远解不出：
+  - A 的 `pending.anchor` 仍指旧路径 → 下一轮 `_split_recheck` 见锚点消失，把 A
+    标 failed（“跨目录分卷等待中源文件或分卷锚点已消失，已中止自动归拢”）；
+  - `_trace_produced` 先 `_traced_put` 再 `_handle` → `_handle` 的 traced 去重
+    守卫直接 `return "done"`（先写后查），defer 后也没人再调；
+  - `_handle` 的 volume_ready 归拢后只 defer，追溯产生的压缩包不在监听表层，
+    没有下一轮轮询复判到齐。
+- 修法：
+  - 新增 `_retarget_split_pending_on_move`：`_gather_and_consolidate`（及百度清单
+    `_consolidate_cross_dir_volumes`）每搬一个文件，把 `_split_pending` 里指向该
+    旧路径的 anchor 改到新路径、清 `last_check`、置 `retry_pending`，让原等待任务
+    下一轮直接在新位置重试；成功照常落终态 done + 写 `output_dir` + 回收原源文件。
+  - 新增 `_split_pending_adopts_series`：追溯首卷缺末卷时若有等待任务锚点已归拢
+    到同目录同系列，则 defer 交给该任务，避免重复解压；无等待任务接手时，本轮
+    归拢后立即复判一次 `volume_ready`，到齐就继续解压。
+  - `_split_recheck` 成功时 `error=""` 清掉等待期旧错误文案（`update_task_state`
+    对 None 字段不落库，必须空串覆盖）。
+  - `_trace_produced` 不再提前写 `traced`，交给 `_handle` 进入解压前自己
+    `_traced_put`。
+- 新增 `test_split_crossdir_adopt.py`（21 项）；真实 33GB 两段伪装文件按事故
+  顺序复现：自动归拢续解成功，最终 44 个文件 33.17GB，源文件正常回收，任务终态
+  done 无错误文案。
+
+### 修复 E：拖放解压同名多余嵌套（`ui/main_window.py`、`extraction/post.py`、`extract.py`）
+
+- 真机 2026-12-20：拖放合体后的 `X.zip` + `X.z01` 进程序，拖放路径 `promote_to=None`
+  （有意不把不同名顶层文件夹抬到源文件旁），后处理只删源不提升；拖放
+  `output_dir` 按源文件名去扩展名 = `...\X`，包内顶层也是 `X` → 解出
+  `...\X\X\...`，多一层无效外壳。
+- 修法：拖放 `args` 增加 `promote_to_output_dir=True`；`build_post_actions(args,
+  output_dir=None)` 在该标志且 `promote_to` 为空时把 `promote_to` 设为
+  `output_dir` 本身，复用 `promote_extracted_content` 的 `same_place` 分支：只消
+  「输出目录顶层唯一文件夹与输出目录完全同名」的嵌套（多层一并消），不同名顶层 /
+  多条目 / 有顶层文件保持原样；`extract_one` 调 `build_post_actions(args, out_dir)`
+  传入实际输出目录；拖放默认不删源的行为不变。
+- 新增 `test_drop_same_name_collapse.py`（14 项）。
+
+### 测试
+
+- 全量离线套件：**243** 个测试文件，4 个已知失败（`test_dead_share_flow`、
+  `test_need_code_gate`、`test_pyzip_subprocess`、`test_ui_widgets_m2`）。
+- 相关 promote / split / volume / traced / drop 测试全部通过；真实 33GB 复现与
+  拖放同名包真实 7z 用例通过。
+
 ## [2.2.87] - 2026-12-18
 
 > 本次小版本按「改动文件数」累加：v2.2.80 + 7 个源文件

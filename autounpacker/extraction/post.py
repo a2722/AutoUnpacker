@@ -1094,6 +1094,29 @@ def promote_extracted_content(output_dir, promote_to, source, hook=None, merge=F
         except Exception:
             pass
 
+    # 正常跨目录提升后同名的第二类「多余嵌套」（真机 2026-12-18）：
+    # 下载包放在与包内顶层同名的子目录里（E:\test\X\X.7z.001，包内顶层也叫 X），
+    # 源目录就是提升目标 promote_to=E:\test\X，普通提升得到 E:\test\X\X。
+    # 源文件/分卷已回收、中间输出目录已清掉之后，若 promote_to 顶层只剩「本次提升
+    # 出来且与 promote_to 完全同名的唯一文件夹」，它同样是多余外壳 → 把内容搬回
+    # promote_to 顶层（_collapse_same_name_nesting 同一套实现），promoted 指回
+    # promote_to。promote_to 里还有别的东西（或还有没回收成功的源文件）则不动。
+    if (not same_place and promoted):
+        try:
+            _inner = Path(promoted)
+            _same_parent = (os.path.normcase(_inner.name)
+                            == os.path.normcase(promote_to.name))
+            _direct_child = (_inner.parent.resolve() == promote_to.resolve())
+            if _same_parent and _direct_child and _inner.is_dir():
+                _c2, _e2 = _collapse_same_name_nesting(promote_to)
+                if _c2:
+                    collapsed_nest += _c2
+                    if _e2 and not nest_err:
+                        nest_err = _e2
+                    promoted = str(promote_to)
+        except Exception:
+            pass
+
     if hook:
         hook(recycled, failed, qmap or None)
 

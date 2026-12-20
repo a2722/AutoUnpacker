@@ -1130,6 +1130,7 @@ class FolderWatcher(threading.Thread):
             try:
                 shutil.move(str(src), str(dest))
                 done.append((src, dest))
+                self._retarget_split_pending_on_move(src, dest)
             except OSError as e:
                 self.hub.log(f"跨目录分卷归拢失败: {src} -> {dest}: {e}")
                 for s, d in reversed(done):   # 回滚，避免半套
@@ -2143,8 +2144,17 @@ class FolderWatcher(threading.Thread):
         # 尾卷，就继续等待。
         elif smart_extract.is_volume_name(name) and smart_extract.is_first_volume(name):
             if not _call_volume_ready(self, fp, wc):
-                self._set_dir_state(wc.get("path"), "waiting", name=name)
-                return "defer"
+                # 追溯产生的压缩包（如任务完成后追溯解出的 .z01）不在监听表层，
+                # 没有任何轮询会再次调用 _handle：若本轮 _volume_ready 里的跨目录
+                # 归拢已把末卷搬到旁边，且没有等待任务接手，就立即复判一次并继续
+                # 解压；否则它会停在 traced 里永远没人解（真机 2026-12-20）。有等待
+                # 任务（锚点已归拢到同目录）时交给它重试，避免重复解压同一套分卷。
+                if (traced and not self._split_pending_adopts_series(fp)
+                        and _call_volume_ready(self, fp, wc)):
+                    pass   # 已到齐：继续走后续解压流程
+                else:
+                    self._set_dir_state(wc.get("path"), "waiting", name=name)
+                    return "defer"
         elif smart_extract.volume_download_pending(fp):
             self.hub.log(f"分卷未到齐（其他分卷仍在下载），暂不解压，等待下载完成: {name}")
             self._set_dir_state(wc.get("path"), "waiting", name=name)
@@ -2589,6 +2599,65 @@ class FolderWatcher(threading.Thread):
         except OSError:
             return ()
 
+    def _retarget_split_pending_on_move(self, src, dest):
+        """跨目录归拢搬走了某个等待任务的锚点：让原等待任务跟随到新位置。
+
+        真机 2026-12-20（任务 #1931/#1932）：A 源解出的嵌套 zip 缺 .z01，登记
+        _split_pending[fpA] 等待锚点 A_out\\X.zip；B 源随后解出 X.z01，追溯处理
+        X.z01 时 _gather_and_consolidate 把 A_out\\X.zip 搬到 B_out\\X.zip。
+        旧逻辑下 A 的 _split_recheck 只看原锚点路径消失 → 把 A 判失败；而 B 的
+        .z01 已进 traced、_trace_produced 又忽略 _handle 的 defer → 合体分卷
+        再也没人解。这里在移动成功后把指向 src 的 pending.anchor 改到 dest，
+        清掉复查节流并置 retry_pending，让 A 的下一轮 _split_recheck 直接在新
+        位置重试（成功则照常把 A 落终态 done 并回收 A 的源文件）。绝不抛异常。
+        返回被改写的等待任务数。"""
+        try:
+            src_key = self._norm_path(src)
+        except Exception:
+            return 0
+        n = 0
+        now = time.time()
+        for st in list(self._split_pending.values()):
+            try:
+                if self._norm_path(Path(st.get("anchor") or "")) == src_key:
+                    st["anchor"] = str(dest)
+                    st["last_check"] = 0.0
+                    st["since"] = now
+                    st["retry_pending"] = True
+                    n += 1
+            except Exception:
+                continue
+        if n:
+            try:
+                self.hub.log(
+                    f"跨目录分卷归拢：{n} 个等待任务的锚点跟随 "
+                    f"{Path(src).name} -> {Path(dest).parent}")
+            except Exception:
+                pass
+        return n
+
+    def _split_pending_adopts_series(self, fp):
+        """是否有等待任务已把锚点落在 fp 所在目录（同系列合体包由它来重试）。
+
+        仅用于「追溯产生的首卷（如 .z01）本轮 _volume_ready 返回 False」时判断：
+        若有等待任务已归拢到同目录（例如 .zip 锚点），把重试/提取交给该任务，
+        避免同一套分卷被两条路径重复解压。绝不抛异常。"""
+        try:
+            parent_key = self._norm_path(Path(fp).parent)
+            fp_name = Path(fp).name
+            for st in list(self._split_pending.values()):
+                a = Path(st.get("anchor") or "")
+                if self._norm_path(a.parent) != parent_key:
+                    continue
+                try:
+                    if smart_extract.is_volume_file(a.name, fp_name, a.stem):
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
     def _gather_and_consolidate(self, anchor, wc):
         """在监听根（与输出目录，若配置）范围内寻找锚点的跨目录分卷兄弟并移到锚点旁。
 
@@ -2635,6 +2704,10 @@ class FolderWatcher(threading.Thread):
                         shutil.move(str(cand), str(dest))
                         moved += 1
                         self.hub.log(f"跨目录分卷归拢: {cand} -> {dest}")
+                        # 如果被搬走的正是另一个等待任务的缺卷锚点，让那个等待
+                        # 任务跟随到新位置（否则它的 _split_recheck 会误判锚点
+                        # 消失并把任务标失败，而合体分卷从此无人再解）。
+                        self._retarget_split_pending_on_move(cand, dest)
                         try:
                             cand.parent.rmdir()   # 搬空则清掉来源目录
                         except OSError:
@@ -2888,8 +2961,11 @@ class FolderWatcher(threading.Thread):
                 try:
                     orig_tid = st.get("tid")
                     if orig_tid:
+                        # error="" 清掉等待期的「分卷缺兄弟卷，等待跨目录归拢」旧文案：
+                        # update_task_state 对 None 字段不落库，必须给空串才能覆盖。
                         db.update_task_state(
-                            orig_tid, "done", finished_at=int(time.time()),
+                            orig_tid, "done", error="",
+                            finished_at=int(time.time()),
                             output_dir=(result.get("promoted_dir")
                                         or str(Path(st["anchor"]).parent)))
                         _tasks_changed(self.hub)
@@ -2980,7 +3056,10 @@ class FolderWatcher(threading.Thread):
                 if self._is_same_traced(self.traced.get(abs_pf), ident):
                     self._traced_touch(abs_pf)
                     continue
-                self._traced_put(abs_pf, ident)
+                # 不在这里提前写 traced：_handle 在真正进入解压前会自己 _traced_put；
+                # 若先写再调，_handle 的 traced 去重守卫会把这次追溯当成「已处理」
+                # 直接 return "done"（只有首卷缺末卷在守卫之前 defer 才侥幸没被吞）。
+                # 提前写还会让 defer 的首卷永久停在 traced、后续没人再调 _handle。
                 self.hub.log(f"追溯解压产生的压缩包: {pf.name}")
                 self._handle(pf, wc, traced=True)
 

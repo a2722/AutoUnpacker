@@ -1093,6 +1093,10 @@ class MainWindow(QMainWindow):
                     delete_source=bool(drop_delete_source),
                     run_script=None, script_args=[],
                     promote_to=None,
+                    # 拖放不把不同名顶层文件夹抬到源文件旁；只让后处理在
+                    # output_dir 内消除「包内顶层与输出目录完全同名」的多余嵌套
+                    # （X.zip 里是 X\... → X\... 而非 X\X\...）。
+                    promote_to_output_dir=True,
                     promote_merge=bool(self.state.snapshot().get("promote_merge", True)),
                 )
                 self.hub.q.put({"type": "progress_start"})

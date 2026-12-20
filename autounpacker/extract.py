@@ -343,7 +343,8 @@ def extract_one(engine, source, out_arg, user_passwords, options, args,
         # 单独摘成 post_logs，供 GUI/监听链路把它们接到运行日志里，不再只留在
         # result 内部无人看见。
         _n0 = len(result.get("logs") or [])
-        apply_post_actions(result, source, out_dir, build_post_actions(args))
+        apply_post_actions(result, source, out_dir,
+                           build_post_actions(args, out_dir))
         result["post_logs"] = (result.get("logs") or [])[_n0:]
         for _line in result["post_logs"]:
             print(_line)

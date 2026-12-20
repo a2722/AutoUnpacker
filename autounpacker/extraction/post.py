@@ -356,11 +356,19 @@ def is_clean_success(result):
     return True
 
 
-def build_post_actions(args):
+def build_post_actions(args, output_dir=None):
     actions = []
     if args.move_to:
         actions.append({"action_type": "move_to_dir", "target_dir": args.move_to})
     promote_to = getattr(args, "promote_to", None)
+    # 拖放解压不指定 promote_to（不想把不同名的顶层文件夹抬到源文件旁），但
+    # output_dir 本身按「源文件名去扩展名」命名；若包内顶层文件夹同名（X.zip 里
+    # 是 X\...），默认会得到 X\X\... 的多余嵌套。promote_to_output_dir=True 时
+    # 把提升目标设为 output_dir 本身 → promote_extracted_content 的 same_place
+    # 分支只消同名多余嵌套，不同名/多条目保持原样（真机 2026-12-20 拖放复现）。
+    if (not promote_to and output_dir is not None
+            and getattr(args, "promote_to_output_dir", False)):
+        promote_to = str(output_dir)
     # 删除前意图钩子（pre_hook(targets)，在真正回收/删除之前回调）：随动作下传，
     # 用于先落盘「正在删除…」，避免删除与结果记录之间的崩溃窗口丢失还原明细。
     pre_hook = getattr(args, "pre_hook", None)

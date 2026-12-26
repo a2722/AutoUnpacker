@@ -31,6 +31,27 @@ _ROW_ACT = {
     "ignore": ("close", "从队列移除"),
 }
 _ROW_ACT_FALLBACK = ("details", "open_dir", "retry")
+# 小表一次性建全行内按钮（兼容测试/小列表）；大表只给当前可见区 ± 缓冲建控件，
+# 否则历史视图 500 行会创建 ~2000 个 QPushButton/Glyph，切换时明显卡顿。
+_ACTIONS_EAGER_MAX = 60
+
+
+def _action_kinds_for_task(task):
+    """按任务 dict 计算行内动作（唯一真源 task_actions）；只对需要的状态查源文件。"""
+    try:
+        from ..task_actions import source_exists, task_action_set
+    except Exception:
+        return list(_ROW_ACT_FALLBACK)
+    try:
+        state = _task_state_key(task or {})
+        src_exists = False
+        if state in ("need_password", "failed", "canceled"):
+            src_exists = bool(source_exists(task or {}))
+        kinds = [k for k, _l, _r in task_action_set(state, src_exists)]
+    except Exception:
+        return list(_ROW_ACT_FALLBACK)
+    picked = [k for k in kinds if k in _ROW_ACT and k != "details"]
+    return ["details"] + picked
 
 
 class TaskModel(QAbstractTableModel):
@@ -233,11 +254,33 @@ class TaskTable(QTableView):
             hh.setSectionResizeMode(col, QHeaderView.Fixed)
             self.setColumnWidth(col, width)
         self._action_widgets = []
+        self._action_by_row = {}
+        self._action_kinds_cache = {}
         self._last_tasks_sig = None      # 上次装载的显示行指纹（保视图刷新短路用）
         sm = self.selectionModel()
         if sm is not None:
             sm.currentRowChanged.connect(self._on_current_row)
         self.doubleClicked.connect(self._on_double_clicked)
+        try:
+            sb = self.verticalScrollBar()
+            sb.valueChanged.connect(self._on_scroll_value_changed)
+            sb.rangeChanged.connect(self._on_scroll_range_changed)
+        except Exception:
+            pass
+
+    def _on_scroll_value_changed(self, _value=0):
+        self._ensure_visible_actions()
+
+    def _on_scroll_range_changed(self, _minimum=0, _maximum=0):
+        self._ensure_visible_actions()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._ensure_visible_actions()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._ensure_visible_actions()
 
     def set_tasks(self, rows, scroll_to_top=True):
         """重建任务表。
@@ -257,9 +300,10 @@ class TaskTable(QTableView):
         self._last_tasks_sig = sig
         self._clear_actions()
         self._model.set_tasks(rows)
-        self._build_actions()
         if scroll_to_top:
             self.scroll_to_top()
+        self._build_actions()
+        self._ensure_visible_actions()
 
     def scroll_value(self):
         """当前垂直滚动位置（异常时返回 0，绝不打断刷新）。"""
@@ -289,42 +333,74 @@ class TaskTable(QTableView):
         直接在行内「忽略 / 从队列移除」。任何异常退化为旧的 3 按钮集合。
         """
         try:
-            # function-local import：真源是叶子模块 ui.task_actions（不依赖本包，无环）。
-            from ..task_actions import source_exists, task_action_set
-        except Exception:
-            return list(_ROW_ACT_FALLBACK)
-        try:
             task = {}
             for r in self._model.tasks():
                 if r.get("id") == task_id:
                     task = r
                     break
-            kinds = [k for k, _l, _r in
-                     task_action_set(str(task.get("state") or ""),
-                                     source_exists(task))]
+            return _action_kinds_for_task(task)
         except Exception:
             return list(_ROW_ACT_FALLBACK)
-        picked = [k for k in kinds if k in _ROW_ACT and k != "details"]
-        return ["details"] + picked
 
     def _build_actions(self):
+        n = self._model.rowCount()
         widest = 1
-        for row in range(self._model.rowCount()):
-            task_id = self._model.data(
-                self._model.index(row, TaskModel.COL_STATE), Qt.UserRole)
-            try:
-                tid = int(task_id)
-            except Exception:
-                continue
-            kinds = self._row_action_kinds(tid)
+        cache = {}
+        for row in range(n):
+            task = self._model.task_at(row) or {}
+            kinds = _action_kinds_for_task(task)
+            cache[row] = kinds
             widest = max(widest, len(kinds))
-            widget = self._make_action_widget(tid, kinds)
-            self.setIndexWidget(self._model.index(row, TaskModel.COL_ACT), widget)
-            self._action_widgets.append(widget)
+        self._action_kinds_cache = cache
         # 动作列按「本次最宽的一行」给宽：动作数随状态变化，固定宽度会挤掉按钮。
         try:
             self.setColumnWidth(TaskModel.COL_ACT,
                                 max(106, widest * 30 + (widest - 1) * 4 + 8))
+        except Exception:
+            pass
+        if n <= _ACTIONS_EAGER_MAX:
+            for row in range(n):
+                self._add_action_widget(row)
+        else:
+            # 大表（历史 500 行）：只建可见区 ± 8 行；滚动/缩放时按需补建。
+            self._ensure_visible_actions()
+
+    def _add_action_widget(self, row, kinds=None):
+        try:
+            if row in self._action_by_row:
+                return
+            task_id = self._model.data(
+                self._model.index(row, TaskModel.COL_STATE), Qt.UserRole)
+            tid = int(task_id)
+            if kinds is None:
+                kinds = self._action_kinds_cache.get(row)
+                if kinds is None:
+                    kinds = _action_kinds_for_task(self._model.task_at(row) or {})
+            widget = self._make_action_widget(tid, kinds)
+            self.setIndexWidget(self._model.index(row, TaskModel.COL_ACT), widget)
+            self._action_by_row[row] = widget
+            self._action_widgets.append(widget)
+        except Exception:
+            pass
+
+    def _ensure_visible_actions(self):
+        """大表按需补建可见区动作控件（模板方法：小表已在 _build_actions 全建）。"""
+        try:
+            n = self._model.rowCount()
+            if n <= _ACTIONS_EAGER_MAX or not self._action_kinds_cache:
+                return
+            top = self.rowAt(0)
+            vh = self.viewport().height()
+            bottom = self.rowAt(max(0, vh - 1)) if vh > 0 else -1
+            if top < 0:
+                top = 0
+            if bottom < top:
+                bottom = min(n - 1, top + 12)
+            start = max(0, top - 8)
+            end = min(n - 1, bottom + 8)
+            for row in range(start, end + 1):
+                if row not in self._action_by_row:
+                    self._add_action_widget(row)
         except Exception:
             pass
 
@@ -359,6 +435,8 @@ class TaskTable(QTableView):
             except Exception:
                 pass
         self._action_widgets = []
+        self._action_by_row = {}
+        self._action_kinds_cache = {}
 
     def _on_current_row(self, current, previous=None):
         if not current.isValid():

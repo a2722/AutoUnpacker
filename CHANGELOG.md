@@ -15,8 +15,15 @@
 - `NavTabs`（顶部任务/运行日志/密码本/删除回溯/设置）：激活下划线改为独立
   `navIndicator` 蓝色横线滑动（320ms OutCubic，仅横线做动画），文字/图标的
   激活色仍瞬间切换；移除 `navTab` 激活态的静态 `border-bottom`。
-- 离线回归：新增 `test_nav_underline_animation.py`（20 项）；
+- 离线回归：新增 `test_nav_underline_animation.py`（27 项，含宿主同项回写场景）；
   `test_seg_animation_spinner.py` 同步更新 320ms 与 retarget 断言。
+- 修复动画被「同项回写」瞬间打断：`_on_view` / `set_result_filter` / `set_log_scope`
+  在点击后对同一项再调 `SegControl.set_current` 时，若正在滑动不再重刷对齐——
+  任务页队列/历史/失败切换、日志范围「全部 ↔ 当前任务」双向都能完整滑动。
+- 历史视图（500 行）切换卡顿优化：`TaskTable` 大表（> 60 行）行内动作按钮改为
+  只建可视区 ± 8 行、滚动/缩放按需补建；`done` / `queued` / `extracting` 行
+  不再无谓做源文件存在性探测。合成 500 行 `set_tasks` 由约 238ms 降到约 12ms
+  （行内按钮控件约 3700 → 160 个）；新增 `test_tasktable_lazy_actions.py`（9 项）。
 
 ## [2.2.96] - 2026-12-20
 

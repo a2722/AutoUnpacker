@@ -630,7 +630,10 @@ class NavTabs(QWidget):
         key = str(key)
         changed = (key != self._current)
         self._current = key
-        self._refresh_active(animate=changed)
+        if changed:
+            self._refresh_active(animate=True)
+        elif not self._anim_running:
+            self._refresh_active(animate=False)
         self.currentChanged.emit(key)
 
     def set_current(self, key):
@@ -639,7 +642,10 @@ class NavTabs(QWidget):
             return
         changed = (key != self._current)
         self._current = key
-        self._refresh_active(animate=changed)
+        if changed:
+            self._refresh_active(animate=True)
+        elif not self._anim_running:
+            self._refresh_active(animate=False)
 
     def _refresh_active(self, animate=True):
         """同步各 tab 的 active 文案/图标，并移动底部横线（只有换项才动画）。"""

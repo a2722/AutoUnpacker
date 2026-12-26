@@ -578,7 +578,12 @@ class SegControl(QWidget):
     def _select(self, data, emit):
         changed = (data != self._current)
         self._current = data
-        self._refresh(animate=changed)
+        if changed:
+            self._refresh(animate=True)
+        elif not self._anim_running:
+            # 同项回写（如宿主 _on_view / set_current_task 里再 set_current 一次）：
+            # 仅在停稳时做幂等对齐；动画途中绝不重刷，否则会把正在滑的蓝框瞬间拍回终点。
+            self._refresh(animate=False)
         if emit:
             self.currentChanged.emit(data)
 

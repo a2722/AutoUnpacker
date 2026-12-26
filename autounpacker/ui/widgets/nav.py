@@ -4,8 +4,9 @@
 
 from PyQt5.QtWidgets import (QLabel, QWidget, QHBoxLayout, QProgressBar,
                              QSizePolicy, QApplication)
-from PyQt5.QtCore import (Qt, QSize, pyqtSignal, QParallelAnimationGroup,
-                          QPropertyAnimation, QEasingCurve)
+from PyQt5.QtCore import (Qt, QSize, QEvent, QRect, pyqtSignal,
+                          QParallelAnimationGroup, QPropertyAnimation,
+                          QEasingCurve)
 
 from ..style import PALETTE
 from .common import dir_state_key, repolish_tree, _clear_layout, _StatusLamp
@@ -561,9 +562,15 @@ class _NavTab(LayoutButton):
 
 
 class NavTabs(QWidget):
-    """顶部标签页：互斥激活；(key, label) 列表 + 计数徽标。"""
+    """顶部标签页：互斥激活；(key, label) 列表 + 计数徽标。
+
+    激活态仅用底部的 2px 蓝色横线表达；横线由独立 `navIndicator` 子控件绘制，
+    切换时用 QPropertyAnimation 从旧标签几何滑到新标签（320ms OutCubic：起步快、
+    后段缓出），停稳零动画。文字/图标蓝灰切换仍由 active 属性 QSS 立即完成。
+    """
 
     currentChanged = pyqtSignal(str)
+    ANIM_MS = 320
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -572,14 +579,35 @@ class NavTabs(QWidget):
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self._tabs = []
         self._current = None
+        self._indicator_placed = False
+        self._anim_running = False
+        self._suppress_snap = False
         self._lay = QHBoxLayout(self)
         self._lay.setContentsMargins(4, 0, 12, 0)
         self._lay.setSpacing(2)
         self._lay.addStretch(1)
+        # 底部蓝色横线（独立子控件，位置由动画驱动；不拦截鼠标）
+        self._indicator = QWidget(self)
+        self._indicator.setObjectName("navIndicator")
+        self._indicator.setAttribute(Qt.WA_StyledBackground, True)
+        self._indicator.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._indicator.hide()
+        self._anim = QPropertyAnimation(self._indicator, b"geometry", self)
+        self._anim.setDuration(self.ANIM_MS)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.finished.connect(self._on_anim_finished)
 
     def set_tabs(self, items):
+        try:
+            self._anim.stop()
+        except Exception:
+            pass
+        self._anim_running = False
+        self._indicator_placed = False
+        self._indicator.hide()
         for tab in self._tabs:
             try:
+                tab.removeEventFilter(self)
                 self._lay.removeWidget(tab)
                 tab.setParent(None)
                 tab.deleteLater()
@@ -590,27 +618,194 @@ class NavTabs(QWidget):
             key, label = pair[0], pair[1]
             tab = _NavTab(key, label, self)
             tab.clicked.connect(lambda _=False, k=str(key): self._on_clicked(k))
+            tab.installEventFilter(self)
             self._lay.insertWidget(i, tab)
             self._tabs.append(tab)
         keys = [t.key for t in self._tabs]
         if self._current not in keys:
             self._current = keys[0] if keys else None
-        for tab in self._tabs:
-            tab.set_active(tab.key == self._current)
+        self._refresh_active(animate=False)
 
     def _on_clicked(self, key):
+        key = str(key)
+        changed = (key != self._current)
         self._current = key
-        for tab in self._tabs:
-            tab.set_active(tab.key == key)
+        self._refresh_active(animate=changed)
         self.currentChanged.emit(key)
 
     def set_current(self, key):
         key = str(key)
         if key not in [t.key for t in self._tabs]:
             return
+        changed = (key != self._current)
         self._current = key
+        self._refresh_active(animate=changed)
+
+    def _refresh_active(self, animate=True):
+        """同步各 tab 的 active 文案/图标，并移动底部横线（只有换项才动画）。"""
+        self._suppress_snap = True
+        try:
+            for tab in self._tabs:
+                tab.set_active(tab.key == self._current)
+            try:
+                self._lay.activate()     # 字重/徽标变化后的目标几何先落定
+            except Exception:
+                pass
+        finally:
+            self._suppress_snap = False
+        self._place_indicator(self._active_tab(), animate=bool(animate))
+
+    def _active_tab(self):
         for tab in self._tabs:
-            tab.set_active(tab.key == key)
+            if tab.key == self._current:
+                return tab
+        return None
+
+    def _indicator_rect_for(self, tab):
+        try:
+            r = tab.geometry()
+        except Exception:
+            return QRect()
+        if r.width() <= 2 or r.height() <= 2:
+            return QRect()
+        h = 2
+        # 横线贴 NavTabs 底边（与下方 1px 卡片分隔线重叠，蓝色盖在其上）
+        return QRect(r.x(), self.height() - h, r.width(), h)
+
+    def _place_indicator(self, tab, animate=True):
+        try:
+            if tab is None:
+                self._indicator.hide()
+                self._indicator_placed = False
+                return
+            target = self._indicator_rect_for(tab)
+            if target.isNull() or not target.isValid():
+                return
+            existing = self._indicator.geometry()
+            can_animate = (animate and self._indicator_placed and self.isVisible()
+                           and tab.isVisible() and existing.width() > 2
+                           and existing.height() >= 2)
+            if not can_animate:
+                try:
+                    self._anim.stop()
+                except Exception:
+                    pass
+                self._anim_running = False
+                self._indicator.setGeometry(target)
+                self._indicator_placed = True
+                self._indicator.show()
+                self._indicator.raise_()
+                return
+            if existing == target:
+                self._indicator.show()
+                self._indicator.raise_()
+                return
+            try:
+                self._anim.stop()
+            except Exception:
+                pass
+            self._anim.setStartValue(self._indicator.geometry())
+            self._anim.setEndValue(target)
+            self._indicator_placed = True
+            self._indicator.show()
+            self._indicator.raise_()
+            self._anim_running = True
+            self._anim.start()
+        except Exception:
+            try:
+                self._anim_running = False
+                if tab is not None:
+                    r = self._indicator_rect_for(tab)
+                    if r.isValid() and not r.isNull():
+                        self._indicator.setGeometry(r)
+                        self._indicator_placed = True
+                        self._indicator.show()
+                        self._indicator.raise_()
+            except Exception:
+                pass
+
+    def _snap_indicator(self):
+        try:
+            if self._anim_running:
+                self._anim.stop()
+                self._anim_running = False
+        except Exception:
+            pass
+        tab = self._active_tab()
+        if tab is None:
+            return
+        r = self._indicator_rect_for(tab)
+        if r.isNull() or not r.isValid():
+            return
+        try:
+            self._indicator.setGeometry(r)
+            self._indicator_placed = True
+            self._indicator.show()
+            self._indicator.raise_()
+        except Exception:
+            pass
+
+    def _retarget_indicator(self):
+        """动画途中布局变化：只更新横线终点，不打断正在跑的滑动。"""
+        try:
+            tab = self._active_tab()
+            if tab is None:
+                return
+            target = self._indicator_rect_for(tab)
+            if target.isNull() or not target.isValid():
+                return
+            if self._anim.endValue() != target:
+                self._anim.setEndValue(target)
+        except Exception:
+            pass
+
+    def _on_anim_finished(self):
+        self._anim_running = False
+        try:
+            tab = self._active_tab()
+            if tab is not None:
+                r = self._indicator_rect_for(tab)
+                if not r.isNull() and r.isValid():
+                    self._indicator.setGeometry(r)
+        except Exception:
+            pass
+
+    def is_animating(self):
+        try:
+            return bool(self._anim.state() == QPropertyAnimation.Running)
+        except Exception:
+            return False
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show):
+                if self._suppress_snap:
+                    return False
+                if any(obj is t for t in self._tabs):
+                    if self._anim_running:
+                        self._retarget_indicator()
+                    elif self._indicator_placed:
+                        self._snap_indicator()
+        except Exception:
+            pass
+        return False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        try:
+            if self._anim_running:
+                self._retarget_indicator()
+            elif self._indicator_placed:
+                self._snap_indicator()
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        try:
+            self._snap_indicator()
+        except Exception:
+            pass
 
     def current(self):
         return self._current

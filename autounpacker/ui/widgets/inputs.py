@@ -503,13 +503,13 @@ class SegControl(QWidget):
     """分段控件（队列 N | 历史 N）：互斥，点击发 currentChanged(data)。
 
     选中底块由独立 `segIndicator` 子控件绘制，切换时用 QPropertyAnimation 从原项
-    几何滑到新项（约 190ms OutCubic）；同一时刻只亮一项。动画只在切换瞬间运行，
-    停稳后无任何定时器/循环动画（待机零动画，不抢注意力）。
+    几何滑到新项（320ms OutCubic：起步快、后段慢慢收住）；同一时刻只亮一项。
+    动画只在切换瞬间运行，停稳后无任何定时器/循环动画（待机零动画，不抢注意力）。
     QSS：`segItem[active]` 只管文字色/字重，`segIndicator` 画蓝底（danger 语气红底）。
     """
 
     currentChanged = pyqtSignal(str)
-    ANIM_MS = 190
+    ANIM_MS = 320
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -517,6 +517,7 @@ class SegControl(QWidget):
         self._current = None
         self._indicator_placed = False
         self._anim_running = False
+        self._suppress_snap = False
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -584,13 +585,23 @@ class SegControl(QWidget):
     def _refresh(self, animate=True):
         cur_btn = None
         cur_tone = ""
-        for data, btn in self._buttons:
-            active = (data == self._current)
-            btn.setProperty("active", active)
-            repolish(btn)
-            if active:
-                cur_btn = btn
-                cur_tone = str(btn.property("tone") or "")
+        # 切换 active 会改字重/宽度，布局可能同步移动按钮；这期间先别 snap，
+        # 否则指示块会在动画启动前就被贴到终点、看起来像瞬间跳过去。
+        self._suppress_snap = True
+        try:
+            for data, btn in self._buttons:
+                active = (data == self._current)
+                btn.setProperty("active", active)
+                repolish(btn)
+                if active:
+                    cur_btn = btn
+                    cur_tone = str(btn.property("tone") or "")
+            try:
+                self._lay.activate()     # 让新字重/宽度的目标几何先落定
+            except Exception:
+                pass
+        finally:
+            self._suppress_snap = False
         self._apply_indicator_tone(cur_tone)
         self._place_indicator(cur_btn, animate=bool(animate))
 
@@ -695,6 +706,20 @@ class SegControl(QWidget):
         except Exception:
             pass
 
+    def _retarget_indicator(self):
+        """动画途中按钮几何变了（字重/计数文案/窗口缩放）：只改终点，不打断滑动。"""
+        try:
+            btn = self._target_btn()
+            if btn is None:
+                return
+            target = self._indicator_rect_for(btn)
+            if target.isNull() or not target.isValid():
+                return
+            if self._anim.endValue() != target:
+                self._anim.setEndValue(target)
+        except Exception:
+            pass
+
     def _on_anim_finished(self):
         self._anim_running = False
         try:
@@ -716,15 +741,21 @@ class SegControl(QWidget):
         try:
             et = event.type()
             if et in (QEvent.Move, QEvent.Resize, QEvent.Show):
+                if self._suppress_snap:
+                    return False
                 if obj is self.box:
-                    # 外框尺寸变了：等按钮自己的 Move/Resize 落定后会对齐；
-                    # 这里也给一次兜底直接对齐（不动画）。
-                    if self._indicator_placed and not self._anim_running:
+                    # 外框尺寸变了：动画中更新终点继续滑；停稳时兜底直接对齐。
+                    if self._anim_running:
+                        self._retarget_indicator()
+                    elif self._indicator_placed:
                         self._snap_indicator()
                 elif any(obj is b for _d, b in self._buttons):
                     # 按钮位置/宽度变了（首次布局 / 计数文案变化 / 窗口缩放）：
-                    # 直接对齐当前项，不做滑动动画。
-                    self._snap_indicator()
+                    # 动画中只改终点，绝不中断正在跑的滑动；停稳时才直接对齐。
+                    if self._anim_running:
+                        self._retarget_indicator()
+                    else:
+                        self._snap_indicator()
         except Exception:
             pass
         return False

@@ -5,6 +5,19 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 界面动效修正
+
+- `SegControl`（任务页队列/历史/失败、日志全部/当前任务、日志级别、回溯筛选、密码本筛选）：
+  选中蓝框切换动画改为 **320ms OutCubic**（起步快、后段慢慢收住）；动画途中
+  字重/计数文案/窗口宽度变化只更新终点，不再被布局事件打断成瞬间跳变。
+- `NavTabs`（顶部任务/运行日志/密码本/删除回溯/设置）：激活下划线改为独立
+  `navIndicator` 蓝色横线滑动（320ms OutCubic，仅横线做动画），文字/图标的
+  激活色仍瞬间切换；移除 `navTab` 激活态的静态 `border-bottom`。
+- 离线回归：新增 `test_nav_underline_animation.py`（20 项）；
+  `test_seg_animation_spinner.py` 同步更新 320ms 与 retarget 断言。
+
 ## [2.2.96] - 2026-12-20
 
 > 本次小版本按「改动文件数」累加：v2.2.87 + 9 个源文件

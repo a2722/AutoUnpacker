@@ -713,17 +713,18 @@ QProgressBar#chipProg::chunk { background: $prog_chunk; border-radius: 2px; }
    （单行/多行统一，show / 主题切换后调用）按 fontMetrics().lineSpacing()+3 兜底。 */
 QLabel#stripHint { color: $chip_off_fg; font-size: 11px; padding: 0 1px; }
 
-/* ---- 顶部标签页（激活态用 2px 下划线，禁止用背景块） ---- */
+/* ---- 顶部标签页（激活态用 2px 滑动下划线，禁止用背景块；
+        下划线由 NavTabs 的 navIndicator 子控件绘制并做滑动动画） ---- */
 QPushButton#navTab {
-    background: transparent; border: none; border-bottom: 2px solid transparent;
+    background: transparent; border: none;
     border-radius: 0; padding: 0; color: $section_fg; font-size: 13px;
 }
 QPushButton#navTab:hover { background: transparent; color: $window_fg; }
 QPushButton#navTab[active="true"] {
-    color: $title_fg; border-bottom: 2px solid $title_fg; font-weight: 600;
+    color: $title_fg; font-weight: 600;
 }
 QPushButton#navTab[active="false"] {
-    color: $section_fg; border-bottom: 2px solid transparent;
+    color: $section_fg;
 }
 QPushButton#navTab[active="true"] QLabel { color: $title_fg; font-weight: 600; }
 QPushButton#navTab[active="false"] QLabel { color: $section_fg; }
@@ -731,6 +732,7 @@ QPushButton#navTab QLabel#navBadge {
     background: $cat_hover; color: $badge_fg; border: 1px solid $card_border;
     border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600;
 }
+QWidget#navIndicator { background: $title_fg; border-radius: 1px; }
 
 QFrame#segBox { background: $ctl_bg; border: 1px solid $ctl_border; border-radius: $radius_ctl; }
 QPushButton#segItem {
@@ -739,8 +741,8 @@ QPushButton#segItem {
 }
 QPushButton#segItem[active="false"]:hover { background: $btn_hover; }
 QPushButton#segItem[active="true"] { color: $item_sel_fg; font-weight: 600; }
-/* 滑动选中底块：由 SegControl 的 QPropertyAnimation 移动（切换时 190ms 滑过去，
-   停稳零动画）。蓝底常色，danger 语气（失败项）红底。 */
+/* 滑动选中底块：由 SegControl 的 QPropertyAnimation 移动（切换时 320ms OutCubic
+   滑过去，起步快、后段缓出，停稳零动画）。蓝底常色，danger 语气（失败项）红底。 */
 QWidget#segIndicator { background: $item_sel_bg; border-radius: 2px; }
 /* 语气：失败视图项（有失败数时由 SegControl.set_tone 标 danger） */
 QPushButton#segItem[tone="danger"] { color: $danger_fg; }

@@ -47,8 +47,9 @@ class PasswordBookPage(QWidget):
         self._keyword = ""
         self._search_applied = ""      # 已生效的搜索词（防抖尾随去重用）
         self._filter = "all"
-        # 视图排序状态：默认按命中次数降序（命中多的排最前）；仅重排显示，不写库
-        self._sort_col = _PwModel.COL_HITS
+        # 视图排序状态：默认「剪贴板临时优先（新→旧）」，没有对应列头；
+        # 点击任一列头后才切到按该列排序。仅重排显示，不写库。
+        self._sort_col = None
         self._sort_order = Qt.DescendingOrder
         self._live_signature = None
         # 页不可见时释放行内操作控件（主题切换的全量重抛光只碰可见页的行控件）；
@@ -252,7 +253,9 @@ class PasswordBookPage(QWidget):
                 last = 0.0
             out.append((rec.get("id"), str(rec.get("password") or ""),
                         str(rec.get("source") or ""), _hit_count(rec), last,
-                        str(rec.get("note") or ""), str(rec.get("kind") or "")))
+                        str(rec.get("note") or ""), str(rec.get("kind") or ""),
+                        rec.get("temp_order"),
+                        round(float(rec.get("temp_at") or 0), 6)))
         return tuple(out)
 
     @staticmethod
@@ -361,14 +364,46 @@ class PasswordBookPage(QWidget):
             except Exception:
                 pass
 
+    def _captured_rows(self, rows):
+        """默认顺序：剪贴板临时（新捕获在前），其余按命中次数降序。
+
+        临时口令（以及同口令已在长期密码本、但刚被剪贴板重新收录的行）带
+        temp_at / temp_order 字段：先按捕获时间戳降序，再按收录顺序下标降序
+        （无时间戳的旧桩用下标把列表末尾=最后收录的排最前）。非剪贴板行
+        沿用改造前的默认：命中次数降序，并列按口令大小写不敏感升序兜底。
+        这只是默认视图顺序，不写库；点任一列头即切到按该列排序。
+        """
+        out = sorted(rows, key=lambda r: str(r.get("password") or "").casefold())
+        captured = [r for r in out if r.get("temp_order") is not None]
+        rest = [r for r in out if r.get("temp_order") is None]
+
+        def _cap_key(rec):
+            try:
+                ts = float(rec.get("temp_at") or 0)
+            except Exception:
+                ts = 0.0
+            try:
+                order = int(rec.get("temp_order") or 0)
+            except Exception:
+                order = 0
+            return (ts, order)
+
+        captured.sort(key=_cap_key, reverse=True)
+        rest.sort(key=_hit_count, reverse=True)
+        return captured + rest
+
     def _sorted_rows(self, rows):
         """按当前列头排序状态对可见行做「仅显示层」重排（绝不改写库内顺序）。
 
-        列头点击只在页面数据层重排本列表：解压尝试顺序只由库内 id 顺序决定。
-        排序键：口令（大小写不敏感）/ 来源 / 命中次数（整数）/ 最近命中（原始
-        时间戳）/ 备注；「从未命中」在升 / 降序都排最后；并列按口令作稳定兜底。"""
+        未点列头（_sort_col is None）时走默认顺序：刚进剪贴板的临时口令排最前
+        （见 _captured_rows）。列头点击只在页面数据层重排本列表：解压尝试顺序
+        只由库内 id 顺序决定。排序键：口令（大小写不敏感）/ 来源 / 命中次数
+        （整数）/ 最近命中（原始时间戳）/ 备注；「从未命中」在升 / 降序都排最后；
+        并列按口令作稳定兜底。"""
         col = self._sort_col
         order = self._sort_order
+        if col is None:
+            return self._captured_rows(rows)
         if col not in (_PwModel.COL_PWD, _PwModel.COL_SRC, _PwModel.COL_HITS,
                        _PwModel.COL_LAST, _PwModel.COL_NOTE):
             return list(rows)

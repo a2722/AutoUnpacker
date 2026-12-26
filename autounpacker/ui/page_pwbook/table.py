@@ -329,9 +329,14 @@ class _PwTable(QTableView):
         return out
 
     def set_sort_indicator(self, col, order):
-        """在列头显示排序指示器（▲/▼）；不触发 Qt 自身排序。"""
+        """在列头显示排序指示器（▲/▼）；col=None 表示默认顺序（无对应列头）隐藏指示器。
+
+        不触发 Qt 自身排序。"""
         try:
             hh = self.horizontalHeader()
+            if col is None:
+                hh.setSortIndicatorShown(False)
+                return
             hh.setSortIndicatorShown(True)
             hh.setSortIndicator(int(col), order)
         except Exception:

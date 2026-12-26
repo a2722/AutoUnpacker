@@ -156,6 +156,46 @@ class _PwData:
             pass
         return []                          # 无 state 时不猜临时密码来源，宁缺毋滥
 
+    def temp_entries(self):
+        """临时密码带捕获时间与顺序：[(口令, 捕获时间戳, 顺序下标)]。
+
+        优先读 state.temp_password_entries()（AppState 提供真实捕获时间，剪贴板
+        重复复制同一口令会刷新时间戳）；旧桩 / 无该接口时退回 temp_passwords()
+        列表，时间戳记 0、用列表下标保留「后收录在后」的顺序，排序层仍能让
+        最后收录的临时口令排最前。
+        """
+        entries = []
+        try:
+            if self._state is None:
+                return []
+            getter = getattr(self._state, "temp_password_entries", None)
+            if callable(getter):
+                try:
+                    for idx, item in enumerate(getter() or []):
+                        try:
+                            ts, p = item
+                        except Exception:
+                            continue
+                        p = str(p or "").strip()
+                        if not p:
+                            continue
+                        try:
+                            ts = float(ts or 0)
+                        except Exception:
+                            ts = 0.0
+                        entries.append((p, ts, idx))
+                except Exception:
+                    entries = []
+                if entries:
+                    return entries
+            for idx, p in enumerate(self.temp()):
+                p = str(p or "").strip()
+                if p:
+                    entries.append((p, 0.0, idx))
+        except Exception:
+            return []
+        return entries
+
     def hits(self):
         """解压字典元数据 {口令: {used_count, last_used_at}}（命中统计的唯一来源）。"""
         try:
@@ -186,21 +226,37 @@ class _PwData:
             return -1
 
     def rows(self):
-        """合并成页面行：长期 -> 临时 -> 字典补缺（同口令只留最靠前的一条）。"""
+        """合并成页面行：长期 -> 临时 -> 字典补缺（同口令只留最靠前的一条）。
+
+        剪贴板当前收录的口令（含已同时存在于长期密码本的重复口令）会带上
+        temp_at / temp_order 字段，供页面默认顺序把「刚进剪贴板的临时密码」
+        排在最前；数据层本身仍保持长期 -> 临时 -> 字典的稳定基础顺序。
+        """
         hits = self.hits()
+        entries = self.temp_entries()
+        temp_meta = {}
+        for p, ts, order in entries:
+            temp_meta[p] = (ts, order)      # 重复条目以更靠后的收录为准
         rows = []
         seen = set()
         for rec in self._book_rows():
             p = str((rec or {}).get("password") or "")
             if p and p not in seen:
                 seen.add(p)
-                rows.append(_make_row(p, _source_label((rec or {}).get("source")),
-                                      "book", hits, pid=(rec or {}).get("id"),
-                                      note=(rec or {}).get("note") or ""))
-        for p in self.temp():
+                row = _make_row(p, _source_label((rec or {}).get("source")),
+                                "book", hits, pid=(rec or {}).get("id"),
+                                note=(rec or {}).get("note") or "")
+                meta = temp_meta.get(p)
+                if meta is not None:
+                    row["temp_at"], row["temp_order"] = meta
+                rows.append(row)
+        for p, ts, order in entries:
             if p not in seen:
                 seen.add(p)
-                rows.append(_make_row(p, _SOURCE_TEMP, "temp", hits))
+                row = _make_row(p, _SOURCE_TEMP, "temp", hits)
+                row["temp_at"] = ts
+                row["temp_order"] = order
+                rows.append(row)
 
         def _rank(item):
             meta = item[1] if isinstance(item[1], dict) else {}

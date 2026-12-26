@@ -5,7 +5,11 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.2.103] - 2026-12-27
+
+> 本次小版本按「改动文件数」累加：v2.2.96 + 7 个源文件
+> （`ui/style.py`、`ui/widgets/inputs.py`、`ui/widgets/nav.py`、`ui/widgets/tasks.py`、
+> `ui/page_pwbook/data.py`、`ui/page_pwbook/page.py`、`ui/page_pwbook/table.py`）。
 
 ### 界面动效修正
 
